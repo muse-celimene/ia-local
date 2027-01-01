@@ -1,4 +1,4 @@
-# ia-local — prototype benchmark v0.2.1 (diagnostic)
+# ia-local — prototype benchmark v0.2.2 (diagnostic)
 
 Mesurer sur le Galaxy SM-A715F/DS (Snapdragon 730, Adreno 618, 6 Go RAM)
 ce qui décidera la répartition CPU/GPU du moteur d'inférence :
@@ -18,6 +18,11 @@ Le build se fait sur GitHub Actions (pas de wrapper Gradle dans le dépôt) :
 
 Versions fixées : AGP 8.5.2, JDK 17, compileSdk/targetSdk 34, minSdk 26,
 NDK 26.1.10909125, CMake 3.22.1, ABI `arm64-v8a` uniquement.
+Les shaders `cpp/*.comp` sont compilés au build par le `glslc` du NDK
+(`<NDK>/shader-tools/<host-tag>/glslc`, SPIR-V Vulkan 1.0) ; si `glslc`
+est introuvable, le build échoue proprement. Fallback explicite
+uniquement : `-DIA_LOCAL_USE_EMBEDDED_SPV=ON` (SPIR-V embarqué corrigé
+de `cpp/shaders_spv.h`).
 
 ## Installer sur le Galaxy
 
@@ -33,7 +38,11 @@ NDK 26.1.10909125, CMake 3.22.1, ABI `arm64-v8a` uniquement.
 
 ## Lancer
 
-La v0.2 plantait après le bouton sur l'appareil. La v0.2.1 sépare :
+La v0.2 plantait après le bouton sur l'appareil ; la v0.2.1 a localisé
+le plantage dans `vkCreateComputePipelines` (premier pipeline, matvec).
+Cause : les `OpPhi` des boucles du SPIR-V assemblé à la main étaient mal
+encodés. La v0.2.2 compile les shaders avec `glslc` et crée d'abord un
+pipeline trivial de diagnostic, journalisé séparément. Boutons :
 **CPU seul**, **Vulkan seul**, **Tout**. Avant chaque étape, l'app écrit
 l'étape courante dans ses préférences (commit synchrone) ; si elle plante,
 rouvrir l'app affiche « Plantage précédent après l'étape : X ». Le
@@ -59,8 +68,8 @@ marqueur n'est effacé qu'en fin normale d'un run. Procédure : lancer
   C'est la mesure clé du decode réel : extrapolée à un modèle, elle donne
   les tokens/s selon les paramètres actifs par token.
 - **GPU Vulkan compute** (chargé dynamiquement via `libvulkan.so`,
-  SPIR-V précompilé embarqué dans `cpp/shaders_spv.h`, sources GLSL
-  équivalentes `cpp/*.comp` non utilisées au build) : nom du GPU,
+  shaders `cpp/*.comp` compilés au build par le `glslc` du NDK,
+  pipeline trivial de diagnostic créé en premier) : nom du GPU,
   version API, limites workgroup, copie de la matrice, matvec et matmul
   kernel seul (dispatchs répétés, une soumission) et avec
   soumission+attente par itération, écart de résultat vs CPU.
@@ -68,5 +77,9 @@ marqueur n'est effacé qu'en fin normale d'un run. Procédure : lancer
 
 Résultats v0.1 sur l'appareil : bande passante ~10-11 Go/s, matvec float
 meilleur à 1 thread (6,99 ms, 9,61 Go/s), OpenCL indisponible.
-La v0.2 plantait sur l'appareil après le bouton ; la v0.2.1 identifie
-l'étape fautive et récupère les mesures CPU/Q4 séparément.
+Résultats CPU v0.2.1 : bande passante copie 11,52 Go/s (1 thread),
+matvec float 6,01 ms épinglé cpu6, matvec Q4 meilleur à 2 threads
+(7,80 ms, 1,34 Go/s de poids : limité par la déquantification, ~8× de
+marge avant le plafond mémoire), matmul CPU 6,24 GFLOPS.
+La v0.2.1 plantait dans `vkCreateComputePipelines` ; la v0.2.2 corrige
+la cause (SPIR-V via `glslc`) et doit enfin mesurer l'Adreno.
