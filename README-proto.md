@@ -1,8 +1,9 @@
-# ia-local — prototype benchmark v0
+# ia-local — prototype benchmark v0.2
 
 Mesurer sur le Galaxy SM-A715F/DS (Snapdragon 730, Adreno 618, 6 Go RAM)
 ce qui décidera la répartition CPU/GPU du moteur d'inférence :
-bande passante mémoire, matvec (decode), matmul (prefill), GPU OpenCL.
+bande passante mémoire, matvec float et Q4 (decode), matmul (prefill),
+GPU Adreno via Vulkan compute.
 Aucune permission réseau, aucune dépendance, Java pur + C++17/NEON.
 
 ## Builder
@@ -20,9 +21,13 @@ NDK 26.1.10909125, CMake 3.22.1, ABI `arm64-v8a` uniquement.
 
 ## Installer sur le Galaxy
 
-1. Transférer l'APK sur le téléphone (câble, ou téléchargement direct).
-2. L'ouvrir et autoriser l'installation depuis cette source si Android
-   le demande. APK debug non signé pour le Play Store : normal.
+1. Télécharger l'APK depuis la release GitHub du dépôt
+   `muse-celimene/ia-local` uniquement, et vérifier son empreinte
+   SHA-256 contre celle annoncée avant installation.
+2. Autoriser temporairement l'installation depuis la source utilisée,
+   installer, puis révoquer aussitôt cette autorisation
+   (Paramètres → Applications → Accès spécial → Installer des applis
+   inconnues). APK debug non signé pour le Play Store : normal.
 3. Lancer **ia-local bench**. Idéalement : mode avion, batterie > 50 %,
    téléphone froid, luminosité basse — pour des chiffres comparables.
 
@@ -43,10 +48,22 @@ l'effet de la chauffe (throttling).
   Rappel : en 4 bits, la même matrice pèse ~8 Mo, soit ~8× moins de
   trafic — extrapoler en conséquence.
 - **Matmul 512³** 4 threads : GFLOPS CPU pour le prefill.
-- **GPU OpenCL** (chargé dynamiquement via `libOpenCL.so`) : nom du
-  périphérique, transfert de la matrice, matvec et matmul kernel seul,
-  écart de résultat vs CPU. Si OpenCL est absent ou bloqué sur l'appareil,
-  le rapport l'indique proprement et le repli envisagé est Vulkan compute.
+- **Matvec float 1 thread épinglé** sur le plus gros cœur (affinité) :
+  la v0.1 a montré 1 thread meilleur que 2/4/8 ; le placement change-t-il
+  encore le résultat ?
+- **Matvec Q4** (groupes de 32, déquantification NEON à la volée) en
+  1/2/4 threads : ms/token et Go/s sur les poids quantifiés (~10,5 Mo, scales float incluses).
+  C'est la mesure clé du decode réel : extrapolée à un modèle, elle donne
+  les tokens/s selon les paramètres actifs par token.
+- **GPU Vulkan compute** (chargé dynamiquement via `libvulkan.so`,
+  SPIR-V précompilé embarqué dans `cpp/shaders_spv.h`, sources GLSL
+  équivalentes `cpp/*.comp` non utilisées au build) : nom du GPU,
+  version API, limites workgroup, copie de la matrice, matvec et matmul
+  kernel seul (dispatchs répétés, une soumission) et avec
+  soumission+attente par itération, écart de résultat vs CPU.
+  OpenCL, bloqué sur l'appareil en v0.1, n'est plus qu'un constat rapide.
 
-Ces quatre chiffres tranchent : part du decode sur Adreno vs NEON,
-intérêt du prefill GPU, taille de pack modèle tenable en 6 Go.
+Résultats v0.1 sur l'appareil : bande passante ~10-11 Go/s, matvec float
+meilleur à 1 thread (6,99 ms, 9,61 Go/s), OpenCL indisponible.
+La v0.2 tranche : decode Q4 CPU vs Adreno Vulkan, coût de soumission GPU
+par token, intérêt du prefill GPU.
