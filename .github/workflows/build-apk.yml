@@ -39,7 +39,7 @@ jobs:
       - name: Release APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: bench-v0.2.1
-          name: Benchmark v0.2.1
-          body: "Prototype benchmark ia-local v0.2.1 diagnostic pour Galaxy SM-A715F/DS : la v0.2 plantait apres le bouton. Boutons CPU seul / Vulkan seul / Tout, journal d'etape persistant affiche au relancement apres plantage. Aucune permission. Installer, lancer CPU seul puis Vulkan seul, copier les resultats."
+          tag_name: bench-v0.2.2
+          name: Benchmark v0.2.2
+          body: "Prototype benchmark ia-local v0.2.2 pour Galaxy SM-A715F/DS : la v0.2.1 plantait dans vkCreateComputePipelines (OpPhi SPIR-V mal encodes). Shaders compiles au build par le glslc du NDK, pipeline trivial de diagnostic cree en premier, journal d'etape persistant. Aucune permission. Installer, lancer CPU seul puis Vulkan seul, copier les resultats."
           files: build/outputs/apk/debug/*.apk
