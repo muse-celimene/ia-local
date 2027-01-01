@@ -1,4 +1,4 @@
-# ia-local — prototype benchmark v0.2.2 (diagnostic)
+# ia-local — prototype benchmark v0.3
 
 Mesurer sur le Galaxy SM-A715F/DS (Snapdragon 730, Adreno 618, 6 Go RAM)
 ce qui décidera la répartition CPU/GPU du moteur d'inférence :
@@ -38,11 +38,13 @@ de `cpp/shaders_spv.h`).
 
 ## Lancer
 
-La v0.2 plantait après le bouton sur l'appareil ; la v0.2.1 a localisé
-le plantage dans `vkCreateComputePipelines` (premier pipeline, matvec).
-Cause : les `OpPhi` des boucles du SPIR-V assemblé à la main étaient mal
-encodés. La v0.2.2 compile les shaders avec `glslc` et crée d'abord un
-pipeline trivial de diagnostic, journalisé séparément. Boutons :
+La v0.3 optimise les deux goulots mesurés : déquantification Q4 CPU
+(layout nibbles entrelacé, correction -8 repliée, SDOT int8 si le CPU
+déclare dotprod, variante groupe 64 scales fp16, threads épinglés sur
+les gros cœurs) et matvec Vulkan coalescé (poids transposés, vec4,
+Q4 GPU), avec soumissions séparées anti-watchdog (un dispatch par
+soumission, répétitions adaptées, jamais ~200 ms de GPU d'un bloc).
+Boutons :
 **CPU seul**, **Vulkan seul**, **Tout**. Avant chaque étape, l'app écrit
 l'étape courante dans ses préférences (commit synchrone) ; si elle plante,
 rouvrir l'app affiche « Plantage précédent après l'étape : X ». Le
@@ -63,17 +65,17 @@ marqueur n'est effacé qu'en fin normale d'un run. Procédure : lancer
 - **Matvec float 1 thread épinglé** sur le plus gros cœur (affinité) :
   la v0.1 a montré 1 thread meilleur que 2/4/8 ; le placement change-t-il
   encore le résultat ?
-- **Matvec Q4** (groupes de 32, déquantification NEON à la volée) en
-  1/2/4 threads : ms/token et Go/s sur les poids quantifiés (~10,5 Mo, scales float incluses).
-  C'est la mesure clé du decode réel : extrapolée à un modèle, elle donne
-  les tokens/s selon les paramètres actifs par token.
+- **Matvec Q4** : ancien kernel en référence (1/2 threads), puis
+  kernels optimisés épinglés gros cœurs en 1/2 threads — float g32
+  entrelacé, SDOT int8 g32, SDOT/float g64 scales fp16 (~8,91 Mo).
+  Écart vs référence scalaire affiché pour chaque variante. Objectif :
+  approcher le plancher mémoire (~0,95 ms pour 10,5 Mo à 11 Go/s).
 - **GPU Vulkan compute** (chargé dynamiquement via `libvulkan.so`,
-  shaders `cpp/*.comp` compilés au build par le `glslc` du NDK,
-  pipeline trivial de diagnostic créé en premier) : nom du GPU,
-  version API, limites workgroup, copie de la matrice, matvec et matmul
-  kernel seul (dispatchs répétés, une soumission) et avec
-  soumission+attente par itération, écart de résultat vs CPU.
-  OpenCL, bloqué sur l'appareil en v0.1, n'est plus qu'un constat rapide.
+  shaders `cpp/*.comp` compilés au build par le `glslc` du NDK) :
+  matvec naïf (référence), coalescé transposé, coalescé vec4, Q4 GPU
+  coalescé, matmul 512³. Chaque mesure = soumissions séparées avec
+  fence (anti-watchdog), répétitions adaptées au premier temps mesuré,
+  écart vs CPU affiché. OpenCL n'est plus qu'un constat rapide.
 
 Résultats v0.1 sur l'appareil : bande passante ~10-11 Go/s, matvec float
 meilleur à 1 thread (6,99 ms, 9,61 Go/s), OpenCL indisponible.
@@ -81,5 +83,10 @@ Résultats CPU v0.2.1 : bande passante copie 11,52 Go/s (1 thread),
 matvec float 6,01 ms épinglé cpu6, matvec Q4 meilleur à 2 threads
 (7,80 ms, 1,34 Go/s de poids : limité par la déquantification, ~8× de
 marge avant le plafond mémoire), matmul CPU 6,24 GFLOPS.
-La v0.2.1 plantait dans `vkCreateComputePipelines` ; la v0.2.2 corrige
-la cause (SPIR-V via `glslc`) et doit enfin mesurer l'Adreno.
+La v0.2.1 plantait dans `vkCreateComputePipelines` (OpPhi SPIR-V mal
+encodés) ; la v0.2.2 (SPIR-V via `glslc`) a mesuré l'Adreno 618
+(Vulkan 1.1.128) : pipeline trivial OK, copie matrice vers buffer GPU
+2,64 Go/s, matvec GPU naïf 40,71 ms/token (1,65 Go/s, lectures non
+coalescées), puis `VK_ERROR_DEVICE_LOST` (-4) sur la boucle de
+soumission (50 dispatchs en une soumission ≈ 2 s, watchdog probable) ;
+le matmul GPU n'a pas été atteint. La v0.3 corrige ces trois points.
