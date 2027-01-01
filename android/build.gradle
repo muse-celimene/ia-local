@@ -1,0 +1,72 @@
+// ia-local v1 : projet Android mono-module, sans wrapper
+// (Gradle fourni par GitHub Actions). Aucune dependance externe.
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath 'com.android.tools.build:gradle:8.5.2'
+    }
+}
+
+apply plugin: 'com.android.application'
+
+repositories {
+    google()
+    mavenCentral()
+}
+
+android {
+    namespace 're.celimene.ialocal.app'
+    compileSdk 34
+    ndkVersion '26.1.10909125'
+
+    defaultConfig {
+        // Distinct du benchmark (re.celimene.ialocal) : pas de
+        // conflit de signature entre les deux apps.
+        applicationId 're.celimene.ialocal.app'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+        externalNativeBuild {
+            cmake {
+                cppFlags '-std=c++17'
+            }
+        }
+    }
+
+    sourceSets {
+        main {
+            manifest.srcFile 'AndroidManifest.xml'
+            java.srcDirs = ['src']
+            res.srcDirs = []
+            assets.srcDirs = ['assets']
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'cpp/CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+}
