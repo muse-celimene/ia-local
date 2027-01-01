@@ -1,4 +1,4 @@
-# ia-local — prototype benchmark v0.3
+# ia-local — prototype benchmark v0.4
 
 Mesurer sur le Galaxy SM-A715F/DS (Snapdragon 730, Adreno 618, 6 Go RAM)
 ce qui décidera la répartition CPU/GPU du moteur d'inférence :
@@ -38,12 +38,15 @@ de `cpp/shaders_spv.h`).
 
 ## Lancer
 
-La v0.3 optimise les deux goulots mesurés : déquantification Q4 CPU
-(layout nibbles entrelacé, correction -8 repliée, SDOT int8 si le CPU
-déclare dotprod, variante groupe 64 scales fp16, threads épinglés sur
-les gros cœurs) et matvec Vulkan coalescé (poids transposés, vec4,
-Q4 GPU), avec soumissions séparées anti-watchdog (un dispatch par
-soumission, répétitions adaptées, jamais ~200 ms de GPU d'un bloc).
+La v0.4 pousse les deux pistes ouvertes par la v0.3. CPU : SDOT
+multi-lignes (2 et 4 lignes par thread, activations int8 chargées une
+fois par groupe et réutilisées en registres, unpack par shifts signés
+sur nibbles signés, variante prefetch du bloc suivant), SDOT groupe 32
+scales fp16 (~9,44 Mo), SDOT v0.3 gardé en référence. GPU : matvec
+split-K float vec4 et Q4 (chaque ligne découpée en 8/16 partiels,
+32-64k threads au lieu de 4096, réduction finale séparée
+déterministe, sans atomiques). Soumissions séparées anti-watchdog
+inchangées (une mesure par soumission, répétitions adaptées).
 Boutons :
 **CPU seul**, **Vulkan seul**, **Tout**. Avant chaque étape, l'app écrit
 l'étape courante dans ses préférences (commit synchrone) ; si elle plante,
@@ -67,13 +70,15 @@ marqueur n'est effacé qu'en fin normale d'un run. Procédure : lancer
   encore le résultat ?
 - **Matvec Q4** : ancien kernel en référence (1/2 threads), puis
   kernels optimisés épinglés gros cœurs en 1/2 threads — float g32
-  entrelacé, SDOT int8 g32, SDOT/float g64 scales fp16 (~8,91 Mo).
-  Écart vs référence scalaire affiché pour chaque variante. Objectif :
-  approcher le plancher mémoire (~0,95 ms pour 10,5 Mo à 11 Go/s).
+  entrelacé, SDOT int8 g32 (référence v0.3), SDOT g32 scales fp16,
+  SDOT multi-lignes x2/x4 (+prefetch, x4 fp16), SDOT/float g64 scales
+  fp16 (~8,91 Mo). Écart vs référence scalaire affiché pour chaque
+  variante. Objectif : approcher le plancher mémoire (~0,95 ms pour
+  10,5 Mo à 11 Go/s).
 - **GPU Vulkan compute** (chargé dynamiquement via `libvulkan.so`,
   shaders `cpp/*.comp` compilés au build par le `glslc` du NDK) :
-  matvec naïf (référence), coalescé transposé, coalescé vec4, Q4 GPU
-  coalescé, matmul 512³. Chaque mesure = soumissions séparées avec
+  matvec naïf (référence), coalescé transposé, coalescé vec4, vec4
+  split-K 8/16, Q4 GPU coalescé, Q4 split-K 8/16, matmul 512³. Chaque mesure = soumissions séparées avec
   fence (anti-watchdog), répétitions adaptées au premier temps mesuré,
   écart vs CPU affiché. OpenCL n'est plus qu'un constat rapide.
 
@@ -89,4 +94,21 @@ encodés) ; la v0.2.2 (SPIR-V via `glslc`) a mesuré l'Adreno 618
 2,64 Go/s, matvec GPU naïf 40,71 ms/token (1,65 Go/s, lectures non
 coalescées), puis `VK_ERROR_DEVICE_LOST` (-4) sur la boucle de
 soumission (50 dispatchs en une soumission ≈ 2 s, watchdog probable) ;
-le matmul GPU n'a pas été atteint. La v0.3 corrige ces trois points.
+le matmul GPU n'a pas été atteint.
+Résultats v0.3 sur l'appareil (37,4-37,6 °C, stable) : dotprod oui.
+CPU : bande passante copie 10,93 Go/s (1 thread), matvec float
+5,81 ms (1 thread, 11,55 Go/s), Q4 ancien 7,22 ms (2 threads), Q4
+float entrelacé 4,85 ms, **Q4 SDOT g32 2,14 ms à 2 threads épinglés
+cpu6/cpu7 (4,90 Go/s de poids, 15,68 GFLOPS, écart max 0,024 lié à la
+quantification int8 des activations)**, SDOT g64 scales fp16 2,25 ms,
+matmul CPU 6,85 GFLOPS. Le decode CPU SDOT est donc ~3,4x plus rapide
+que l'ancien Q4, plancher mémoire ~0,95 ms encore ~2,3x plus bas.
+GPU Vulkan : shared memory 32 768 o (offset corrigé), aucun device
+lost, contrôles exacts ; matvec naïf 156,62 ms en soumissions
+séparées, coalescé 27,91 ms, coalescé vec4 11,56 ms (5,80 Go/s),
+Q4 GPU coalescé 9,14 ms (plus lent que l'ancien Q4 CPU), matmul GPU
+5,05 GFLOPS (CPU 6,85). GPU decode perdant à 4096 threads : d'où le
+split-K v0.4. Le build v0.3 a pris 27 min, bloqué sur l'installation
+du NDK par sdkmanager : la v0.4 ajoute un cache NDK/Gradle
+(actions/cache) et l'annulation des runs intermédiaires
+(concurrency cancel-in-progress).
