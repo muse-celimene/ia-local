@@ -39,7 +39,7 @@ jobs:
       - name: Release APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: bench-v0.1
-          name: Benchmark v0.1
-          body: Prototype benchmark ia-local (CPU NEON vs Adreno 618) pour Galaxy SM-A715F/DS. Installer l'APK, lancer, appuyer sur Lancer les benchmarks, copier les resultats.
+          tag_name: bench-v0.2
+          name: Benchmark v0.2
+          body: Prototype benchmark ia-local v0.2 pour Galaxy SM-A715F/DS : matvec Q4 NEON, affinite gros coeur, Adreno 618 via Vulkan compute (OpenCL bloque sur l'appareil). Aucune permission. Installer l'APK, lancer, appuyer sur Lancer les benchmarks, copier les resultats.
           files: build/outputs/apk/debug/*.apk
