@@ -1,0 +1,15 @@
+#version 450
+// Shader trivial de diagnostic (v0.2.2) : pipeline cree en premier,
+// avant matvec/matmul, etape journalisee separement. Si le trivial
+// passe et pas le matvec, le probleme est dans le shader matvec ;
+// si le trivial plante aussi, le probleme est dans la creation de
+// pipeline elle-meme (layout, pilote...). Compile au build par le
+// glslc du NDK Android, comme matvec.comp / matmul.comp.
+layout(local_size_x = 64) in;
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= 4096u) return;
+    y[row] = 1.0;
+}

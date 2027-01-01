@@ -1,4 +1,4 @@
-// ia-local, prototype benchmark v0.2.1 (diagnostic).
+// ia-local, prototype benchmark v0.2.2 (diagnostic).
 //
 // Objectif : mesurer sur le telephone cible (Galaxy SM-A715F/DS,
 // Snapdragon 730, Adreno 618, 6 Go RAM) ce qui decidera la repartition
@@ -47,7 +47,14 @@
 #include <cerrno>
 #include <sched.h>
 
+// SPIR-V : genere au build par le glslc du NDK depuis les .comp
+// (voir CMakeLists.txt). Le header embarque corrige n'est qu'un
+// fallback explicite (IA_LOCAL_USE_EMBEDDED_SPV=ON / compilation hote).
+#ifdef IA_LOCAL_GENERATED_SPV
+#include "shaders_spv_generated.h"
+#else
 #include "shaders_spv.h"
+#endif
 
 namespace {
 
@@ -624,7 +631,7 @@ std::string bench_matvec_q4(const float* m, const float* x, int64_t dim) {
 // ------------------------------------------------------------------
 // libvulkan.so est la voie officielle d'acces GPU sur Android.
 // Chargement par dlopen/dlsym, types declares a la main (pas de
-// dependance de link), SPIR-V precompile embarque (shaders_spv.h).
+// dependance de link), SPIR-V compile au build par glslc (NDK).
 
 using VkResult = int32_t;
 using VkFlags = uint32_t;
@@ -946,6 +953,11 @@ struct VkBufferAlloc {
 std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
                          int64_t dim) {
     std::string out = "== GPU Vulkan compute (Adreno) ==\n";
+#ifdef IA_LOCAL_GENERATED_SPV
+    out += "  SPIR-V : compile au build par glslc (NDK Android)\n";
+#else
+    out += "  SPIR-V : embarque corrige (fallback, pas glslc)\n";
+#endif
     Vulkan vk;
     std::string error;
     step("Vulkan dlopen libvulkan.so");
@@ -1082,8 +1094,8 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     std::vector<VkBufferAlloc> buffers;
     VkDescriptorSetLayout set_layout = 0;
     VkPipelineLayout pipeline_layout = 0;
-    VkShaderModule module_matvec = 0, module_matmul = 0;
-    VkPipeline pipe_matvec = 0, pipe_matmul = 0;
+    VkShaderModule module_trivial = 0, module_matvec = 0, module_matmul = 0;
+    VkPipeline pipe_trivial = 0, pipe_matvec = 0, pipe_matmul = 0;
     VkDescriptorPool desc_pool = 0;
     VkCommandPool cmd_pool = 0;
     VkFence fence = 0;
@@ -1092,8 +1104,10 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
         if (fence) vk.vkDestroyFence(device, fence, nullptr);
         if (cmd_pool) vk.vkDestroyCommandPool(device, cmd_pool, nullptr);
         if (desc_pool) vk.vkDestroyDescriptorPool(device, desc_pool, nullptr);
+        if (pipe_trivial) vk.vkDestroyPipeline(device, pipe_trivial, nullptr);
         if (pipe_matvec) vk.vkDestroyPipeline(device, pipe_matvec, nullptr);
         if (pipe_matmul) vk.vkDestroyPipeline(device, pipe_matmul, nullptr);
+        if (module_trivial) vk.vkDestroyShaderModule(device, module_trivial, nullptr);
         if (module_matvec) vk.vkDestroyShaderModule(device, module_matvec, nullptr);
         if (module_matmul) vk.vkDestroyShaderModule(device, module_matmul, nullptr);
         if (pipeline_layout) vk.vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
@@ -1204,14 +1218,14 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     err = vk.vkCreatePipelineLayout(device, &plci, nullptr, &pipeline_layout);
     if (err != VK_SUCCESS) return fail("vkCreatePipelineLayout", err);
 
-    auto make_pipeline = [&](const uint32_t* code, size_t code_size,
-                             VkShaderModule& module,
+    auto make_pipeline = [&](const char* label, const uint32_t* code,
+                             size_t code_size, VkShaderModule& module,
                              VkPipeline& pipeline) -> VkResult {
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.codeSize = code_size;
         smci.pCode = code;
-        step("Vulkan vkCreateShaderModule");
+        step(fmt("Vulkan vkCreateShaderModule %s", label).c_str());
         VkResult e = vk.vkCreateShaderModule(device, &smci, nullptr, &module);
         if (e != VK_SUCCESS) return e;
         VkComputePipelineCreateInfo cpci{};
@@ -1222,13 +1236,22 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
         cpci.stage.pName = "main";
         cpci.layout = pipeline_layout;
         cpci.basePipelineIndex = -1;
-        step("Vulkan vkCreateComputePipelines");
+        step(fmt("Vulkan vkCreateComputePipelines %s", label).c_str());
         return vk.vkCreateComputePipelines(device, 0, 1, &cpci, nullptr,
                                            &pipeline);
     };
-    err = make_pipeline(kMatvecSpv, kMatvecSpvSize, module_matvec, pipe_matvec);
+    // Diagnostic v0.2.2 : pipeline trivial d'abord, etape journalisee
+    // separement. S'il passe et pas le matvec, le shader matvec est en
+    // cause ; s'il plante aussi, c'est la creation de pipeline.
+    err = make_pipeline("trivial", kTrivialSpv, kTrivialSpvSize,
+                        module_trivial, pipe_trivial);
+    if (err != VK_SUCCESS) return fail("pipeline trivial Vulkan", err);
+    out += "  pipeline trivial : OK\n";
+    err = make_pipeline("matvec", kMatvecSpv, kMatvecSpvSize,
+                        module_matvec, pipe_matvec);
     if (err != VK_SUCCESS) return fail("pipeline matvec Vulkan", err);
-    err = make_pipeline(kMatmulSpv, kMatmulSpvSize, module_matmul, pipe_matmul);
+    err = make_pipeline("matmul", kMatmulSpv, kMatmulSpvSize,
+                        module_matmul, pipe_matmul);
     if (err != VK_SUCCESS) return fail("pipeline matmul Vulkan", err);
 
     VkDescriptorPoolSize pool_size{};

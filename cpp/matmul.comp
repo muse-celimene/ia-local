@@ -1,7 +1,6 @@
 #version 450
-// Source GLSL equivalente au SPIR-V embarque dans shaders_spv.h
-// (kMatmulSpv). Le build n'utilise pas ce fichier : aucun outil
-// shader n'est requis, ni en local ni sur GitHub Actions.
+// Compile au build par le glslc du NDK Android (SPIR-V Vulkan 1.0,
+// voir CMakeLists.txt). shaders_spv.h n'est qu'un fallback corrige.
 layout(local_size_x = 16, local_size_y = 16) in;
 layout(std430, binding = 0) readonly buffer A { float a[]; };
 layout(std430, binding = 1) readonly buffer B { float b[]; };
