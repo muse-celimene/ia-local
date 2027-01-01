@@ -13,6 +13,13 @@ buildscript {
 
 apply plugin: 'com.android.application'
 
+// Repositories du projet : necessaires a AGP pour resoudre ses outils
+// (aapt2) meme sans dependance externe de l'app.
+repositories {
+    google()
+    mavenCentral()
+}
+
 android {
     namespace 're.celimene.ialocal'
     compileSdk 34
