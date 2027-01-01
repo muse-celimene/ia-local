@@ -1,4 +1,4 @@
-// ia-local, prototype benchmark v0.2.
+// ia-local, prototype benchmark v0.2.1 (diagnostic).
 //
 // Objectif : mesurer sur le telephone cible (Galaxy SM-A715F/DS,
 // Snapdragon 730, Adreno 618, 6 Go RAM) ce qui decidera la repartition
@@ -66,6 +66,26 @@ std::string fmt(const char* pattern, ...) {
     return std::string(buf);
 }
 
+// Journal d'etapes (v0.2.1) : avant chaque etape, le natif appelle
+// MainActivity.onBenchStep(String), qui ecrit l'etape courante dans
+// SharedPreferences avec commit synchrone. Si le processus meurt
+// (crash pilote, LMK...), l'etape reste lisible au prochain lancement.
+struct StepReporter {
+    JNIEnv* env = nullptr;
+    jobject thiz = nullptr;
+    jmethodID method = nullptr;
+};
+StepReporter g_steps;
+
+void step(const char* name) {
+    if (g_steps.env == nullptr || g_steps.method == nullptr) return;
+    jstring js = g_steps.env->NewStringUTF(name);
+    if (js == nullptr) { g_steps.env->ExceptionClear(); return; }
+    g_steps.env->CallVoidMethod(g_steps.thiz, g_steps.method, js);
+    g_steps.env->DeleteLocalRef(js);
+    if (g_steps.env->ExceptionCheck()) g_steps.env->ExceptionClear();
+}
+
 // Execute fn(begin, end) sur `threads` fils couvrant [0, n).
 template <typename F>
 void parallel_for(int64_t n, int threads, F&& fn) {
@@ -107,6 +127,7 @@ std::string bench_bandwidth() {
     const double bytes_triad = 3.0 * n * sizeof(float);  // 2 lus + 1 ecrit
 
     for (int threads : {1, 4}) {
+        step(fmt("CPU bande passante copie %d thread(s)", threads).c_str());
         // Copie a = b
         auto t0 = Clock::now();
         for (int r = 0; r < reps; ++r) {
@@ -119,6 +140,7 @@ std::string bench_bandwidth() {
         out += fmt("  copie  %d thread(s) : %6.2f Go/s  (%.1f ms/iter)\n",
                    threads, bytes_copy * reps / dt / 1e9, dt * 1e3 / reps);
 
+        step(fmt("CPU bande passante triad %d thread(s)", threads).c_str());
         // Triad a = b + 1.5 * c
         t0 = Clock::now();
         for (int r = 0; r < reps; ++r) {
@@ -183,6 +205,7 @@ std::string bench_matvec_cpu(const float* m, const float* x, float* y,
     const double bytes = static_cast<double>(dim) * dim * sizeof(float);
     const double flops = 2.0 * dim * dim;
     for (int threads : {1, 2, 4, 8}) {
+        step(fmt("CPU matvec float %d thread(s)", threads).c_str());
         matvec_cpu(m, x, y, dim, dim, threads);  // echauffement
         auto t0 = Clock::now();
         for (int r = 0; r < reps; ++r) matvec_cpu(m, x, y, dim, dim, threads);
@@ -232,6 +255,7 @@ std::string bench_matmul_cpu() {
         return out + "  allocation impossible, test saute\n";
     }
     const int reps = 8;
+    step("CPU matmul 512^3 4 threads");
     matmul_cpu(a.data(), b.data(), c.data(), n, 4);  // echauffement
     auto t0 = Clock::now();
     for (int r = 0; r < reps; ++r) matmul_cpu(a.data(), b.data(), c.data(), n, 4);
@@ -393,6 +417,7 @@ std::string bench_matvec_affinity(const float* m, const float* x, float* y,
     cpu_set_t pinned;
     CPU_ZERO(&pinned);
     CPU_SET(best_cpu, &pinned);
+    step(fmt("CPU matvec affinite cpu%d (sched_setaffinity)", best_cpu).c_str());
     if (sched_setaffinity(0, sizeof(pinned), &pinned) != 0) {
         return out + fmt("  sched_setaffinity refuse (errno %d), test saute\n",
                          errno);
@@ -407,6 +432,15 @@ std::string bench_matvec_affinity(const float* m, const float* x, float* y,
 
     if (have_original) {
         sched_setaffinity(0, sizeof(original), &original);
+    } else {
+        // Sans masque d'origine lisible, restaurer tous les coeurs vus
+        // pour ne pas laisser le thread epingle pour la suite.
+        cpu_set_t all;
+        CPU_ZERO(&all);
+        for (unsigned cpu = 0; cpu < cores && cpu < CPU_SETSIZE; ++cpu) {
+            CPU_SET(static_cast<int>(cpu), &all);
+        }
+        sched_setaffinity(0, sizeof(all), &all);
     }
     int ran_on = sched_getcpu();
     out += fmt("  CPU 1 thread epingle cpu%d : %6.2f ms/token, %6.2f Go/s"
@@ -531,6 +565,7 @@ std::string bench_matvec_q4(const float* m, const float* x, int64_t dim) {
         "== Matvec %lldx%lld Q4 groupes de 32 (decode reel) ==\n",
         static_cast<long long>(dim), static_cast<long long>(dim));
     Q4Matrix q;
+    step("CPU Q4 quantification");
     if (!quantize_q4(m, dim, q)) {
         return out + "  allocation Q4 impossible, test saute\n";
     }
@@ -542,6 +577,7 @@ std::string bench_matvec_q4(const float* m, const float* x, int64_t dim) {
 
     std::vector<float> y(static_cast<size_t>(dim), 0.0f);
     // Reference : dequantification scalaire complete, une fois.
+    step("CPU Q4 reference scalaire");
     std::vector<float> y_ref(static_cast<size_t>(dim), 0.0f);
     for (int64_t i = 0; i < dim; ++i) {
         double s = 0.0;
@@ -560,6 +596,7 @@ std::string bench_matvec_q4(const float* m, const float* x, int64_t dim) {
     const int reps = 50;
     const double flops = 2.0 * dim * dim;
     for (int threads : {1, 2, 4}) {
+        step(fmt("CPU matvec Q4 %d thread(s)", threads).c_str());
         matvec_q4_cpu(q, x, y.data(), threads);  // echauffement
         auto t0 = Clock::now();
         for (int r = 0; r < reps; ++r) matvec_q4_cpu(q, x, y.data(), threads);
@@ -911,6 +948,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     std::string out = "== GPU Vulkan compute (Adreno) ==\n";
     Vulkan vk;
     std::string error;
+    step("Vulkan dlopen libvulkan.so");
     if (!vk.load(error)) {
         return out + "  Vulkan indisponible : " + error + "\n";
     }
@@ -923,6 +961,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app;
     VkInstance instance = nullptr;
+    step("Vulkan vkCreateInstance");
     VkResult err = vk.vkCreateInstance(&ici, nullptr, &instance);
     if (err != VK_SUCCESS || instance == nullptr) {
         return out + fmt("  vkCreateInstance : erreur %d\n", err);
@@ -936,6 +975,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     }
 
     uint32_t phys_count = 0;
+    step("Vulkan vkEnumeratePhysicalDevices");
     vk.vkEnumeratePhysicalDevices(instance, &phys_count, nullptr);
     if (phys_count == 0) {
         destroy_instance();
@@ -943,13 +983,18 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     }
     std::vector<VkPhysicalDevice> phys(phys_count);
     vk.vkEnumeratePhysicalDevices(instance, &phys_count, phys.data());
+    if (phys_count == 0 || phys[0] == nullptr) {
+        destroy_instance();
+        return out + "  aucun peripherique Vulkan (2e enumeration)\n";
+    }
     VkPhysicalDevice gpu = phys[0];
 
     // VkPhysicalDeviceProperties lu par offsets (struct trop grosse
     // pour etre redeclaree entierement) : apiVersion 0, driverVersion 4,
     // vendorID 8, deviceID 12, deviceType 16, deviceName 20[256],
     // pipelineCacheUUID 276[16], limits 296 (alignement 8)...
-    alignas(8) uint8_t props[1024] = {0};
+    alignas(8) uint8_t props[2048] = {0};
+    step("Vulkan vkGetPhysicalDeviceProperties");
     vk.vkGetPhysicalDeviceProperties(gpu, props);
     uint32_t api_version, driver_version, device_type;
     std::memcpy(&api_version, props + 0, 4);
@@ -975,7 +1020,9 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
 
     // Famille de files compute.
     uint32_t family_count = 0;
+    step("Vulkan vkGetPhysicalDeviceQueueFamilyProperties");
     vk.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &family_count, nullptr);
+    if (family_count > 64) family_count = 64;  // borne defensive
     std::vector<uint8_t> families(static_cast<size_t>(family_count) * 24, 0);
     vk.vkGetPhysicalDeviceQueueFamilyProperties(gpu, &family_count, families.data());
     int compute_family = -1;
@@ -1004,6 +1051,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     VkDevice device = nullptr;
+    step("Vulkan vkCreateDevice");
     err = vk.vkCreateDevice(gpu, &dci, nullptr, &device);
     if (err != VK_SUCCESS || device == nullptr) {
         destroy_instance();
@@ -1018,10 +1066,12 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     vk.vkGetDeviceQueue(device, static_cast<uint32_t>(compute_family), 0, &queue);
 
     // Types de memoire : VkPhysicalDeviceMemoryProperties par offsets.
-    alignas(8) uint8_t mem_props[1024] = {0};
+    alignas(8) uint8_t mem_props[2048] = {0};
+    step("Vulkan vkGetPhysicalDeviceMemoryProperties");
     vk.vkGetPhysicalDeviceMemoryProperties(gpu, mem_props);
     uint32_t mem_type_count;
     std::memcpy(&mem_type_count, mem_props, 4);
+    if (mem_type_count > 32) mem_type_count = 32;  // VK_MAX_MEMORY_TYPES
     auto mem_type_flags = [&](uint32_t i) -> uint32_t {
         uint32_t flags;
         std::memcpy(&flags, mem_props + 4 + i * 8, 4);
@@ -1062,6 +1112,8 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     };
 
     auto make_buffer = [&](VkDeviceSize size, VkBufferAlloc& alloc) -> VkResult {
+        step(fmt("Vulkan buffer %llu o (create/alloc/bind/map)",
+                 static_cast<unsigned long long>(size)).c_str());
         VkBufferCreateInfo bci{};
         bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bci.size = size;
@@ -1140,6 +1192,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     dslci.bindingCount = 3;
     dslci.pBindings = bindings;
+    step("Vulkan vkCreateDescriptorSetLayout");
     err = vk.vkCreateDescriptorSetLayout(device, &dslci, nullptr, &set_layout);
     if (err != VK_SUCCESS) return fail("vkCreateDescriptorSetLayout", err);
 
@@ -1147,6 +1200,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     plci.setLayoutCount = 1;
     plci.pSetLayouts = &set_layout;
+    step("Vulkan vkCreatePipelineLayout");
     err = vk.vkCreatePipelineLayout(device, &plci, nullptr, &pipeline_layout);
     if (err != VK_SUCCESS) return fail("vkCreatePipelineLayout", err);
 
@@ -1157,6 +1211,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.codeSize = code_size;
         smci.pCode = code;
+        step("Vulkan vkCreateShaderModule");
         VkResult e = vk.vkCreateShaderModule(device, &smci, nullptr, &module);
         if (e != VK_SUCCESS) return e;
         VkComputePipelineCreateInfo cpci{};
@@ -1167,6 +1222,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
         cpci.stage.pName = "main";
         cpci.layout = pipeline_layout;
         cpci.basePipelineIndex = -1;
+        step("Vulkan vkCreateComputePipelines");
         return vk.vkCreateComputePipelines(device, 0, 1, &cpci, nullptr,
                                            &pipeline);
     };
@@ -1183,6 +1239,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     dpci.maxSets = 2;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &pool_size;
+    step("Vulkan vkCreateDescriptorPool");
     err = vk.vkCreateDescriptorPool(device, &dpci, nullptr, &desc_pool);
     if (err != VK_SUCCESS) return fail("vkCreateDescriptorPool", err);
 
@@ -1191,11 +1248,13 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     // Requis pour vkResetCommandBuffer individuel (reutilisation entre mesures).
     cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     cpci.queueFamilyIndex = static_cast<uint32_t>(compute_family);
+    step("Vulkan vkCreateCommandPool");
     err = vk.vkCreateCommandPool(device, &cpci, nullptr, &cmd_pool);
     if (err != VK_SUCCESS) return fail("vkCreateCommandPool", err);
 
     VkFenceCreateInfo fci{};
     fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    step("Vulkan vkCreateFence");
     err = vk.vkCreateFence(device, &fci, nullptr, &fence);
     if (err != VK_SUCCESS) return fail("vkCreateFence", err);
 
@@ -1205,6 +1264,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     cbai.commandBufferCount = 1;
     VkCommandBuffer cmd = nullptr;
+    step("Vulkan vkAllocateCommandBuffers");
     err = vk.vkAllocateCommandBuffers(device, &cbai, &cmd);
     if (err != VK_SUCCESS) return fail("vkAllocateCommandBuffers", err);
 
@@ -1217,6 +1277,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
         dsai.descriptorPool = desc_pool;
         dsai.descriptorSetCount = 1;
         dsai.pSetLayouts = &set_layout;
+        step("Vulkan vkAllocateDescriptorSets + vkUpdateDescriptorSets");
         VkResult e = vk.vkAllocateDescriptorSets(device, &dsai, &set);
         if (e != VK_SUCCESS) return e;
         VkDescriptorBufferInfo infos[3]{};
@@ -1241,7 +1302,10 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     auto run_dispatches = [&](VkPipeline pipeline, VkDescriptorSet set,
                               uint32_t gx, uint32_t gy, int reps,
                               double& seconds) -> VkResult {
-        vk.vkResetCommandBuffer(cmd, 0);
+        step(fmt("Vulkan dispatch %ux%u x%d (record/submit/wait)",
+                 gx, gy, reps).c_str());
+        VkResult re = vk.vkResetCommandBuffer(cmd, 0);
+        if (re != VK_SUCCESS) return re;
         VkCommandBufferBeginInfo cbbi{};
         cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         VkResult e = vk.vkBeginCommandBuffer(cmd, &cbbi);
@@ -1266,7 +1330,8 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
         submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &cmd;
-        vk.vkResetFences(device, 1, &fence);
+        e = vk.vkResetFences(device, 1, &fence);
+        if (e != VK_SUCCESS) return e;
         auto t0 = Clock::now();
         e = vk.vkQueueSubmit(queue, 1, &submit, fence);
         if (e != VK_SUCCESS) return e;
@@ -1284,6 +1349,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     if (err == VK_SUCCESS) err = make_buffer(vec_bytes, buf_x);
     if (err == VK_SUCCESS) err = make_buffer(vec_bytes, buf_y);
     if (err != VK_SUCCESS) return fail("buffers matvec Vulkan", err);
+    step("Vulkan copie matrice vers buffer mappe");
     auto t0 = Clock::now();
     std::memcpy(buf_m.mapped, m, static_cast<size_t>(mat_bytes));
     std::memcpy(buf_x.mapped, x, static_cast<size_t>(vec_bytes));
@@ -1340,6 +1406,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     if (err == VK_SUCCESS) err = make_buffer(mm_bytes, buf_b);
     if (err == VK_SUCCESS) err = make_buffer(mm_bytes, buf_c);
     if (err != VK_SUCCESS) return fail("buffers matmul Vulkan", err);
+    step("Vulkan copie matmul vers buffers mappes");
     {
         std::vector<float> ha(static_cast<size_t>(n * n), 0.5f);
         std::vector<float> hb(static_cast<size_t>(n * n), 0.25f);
@@ -1368,12 +1435,14 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     out += fmt("  (controle matmul : c[0]=%.2f, attendu 64.00)\n",
                static_cast<double>(c_gpu[0]));
 
+    step("Vulkan cleanup (waitIdle/destroy)");
     cleanup();
     return out;
 }
 
 // Essai OpenCL rapide : simple constat, le GPU passe par Vulkan.
 std::string bench_opencl_quick() {
+    step("OpenCL dlopen (constat)");
     OpenCl cl;
     std::string error;
     if (!cl.load(error)) {
@@ -1387,25 +1456,40 @@ std::string bench_opencl_quick() {
 }  // namespace
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_re_celimene_ialocal_MainActivity_runBenchmarks(JNIEnv* env, jobject /*thiz*/) {
+Java_re_celimene_ialocal_MainActivity_runBenchmarks(JNIEnv* env, jobject thiz,
+                                                    jint mode) {
+    // mode : 0 = CPU seul, 1 = Vulkan seul, 2 = tout.
+    g_steps.env = env;
+    g_steps.thiz = thiz;
+    jclass cls = env->GetObjectClass(thiz);
+    g_steps.method = (cls != nullptr)
+        ? env->GetMethodID(cls, "onBenchStep", "(Ljava/lang/String;)V")
+        : nullptr;
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (cls != nullptr) env->DeleteLocalRef(cls);
+
     std::string report;
     try {
         report += fmt("Coeurs vus par le natif : %u\n\n",
                       std::thread::hardware_concurrency());
-        report += bench_bandwidth();
-        report += "\n";
+        if (mode != 1) {
+            step("CPU bande passante (allocation 384 Mo)");
+            report += bench_bandwidth();
+            report += "\n";
+        }
 
         const int64_t dim = 4096;
         std::vector<float> m, x, y;
         try {
+            step("Allocation matrice 4096x4096 (64 Mo)");
             m.assign(static_cast<size_t>(dim * dim), 0.0f);
             x.assign(static_cast<size_t>(dim), 0.0f);
             y.assign(static_cast<size_t>(dim), 0.0f);
         } catch (...) {
             report += "Allocation matvec (64 Mo) impossible, tests matvec/GPU sautes.\n";
+            g_steps = StepReporter{};
             return env->NewStringUTF(report.c_str());
         }
-        // Valeurs deterministes, petites, sans NaN.
         for (int64_t i = 0; i < dim * dim; ++i) {
             m[static_cast<size_t>(i)] =
                 static_cast<float>((i * 2654435761u >> 8) & 0xFF) / 255.0f - 0.5f;
@@ -1414,21 +1498,33 @@ Java_re_celimene_ialocal_MainActivity_runBenchmarks(JNIEnv* env, jobject /*thiz*
             x[static_cast<size_t>(i)] = static_cast<float>(i % 17) / 17.0f;
         }
 
-        report += bench_matvec_cpu(m.data(), x.data(), y.data(), dim);
-        report += "\n";
-        report += bench_matvec_affinity(m.data(), x.data(), y.data(), dim);
-        report += "\n";
-        report += bench_matvec_q4(m.data(), x.data(), dim);
-        report += "\n";
-        report += bench_matmul_cpu();
-        report += "\n";
-        report += bench_vulkan(m.data(), x.data(), y.data(), dim);
-        report += "\n";
-        report += bench_opencl_quick();
+        if (mode != 1) {
+            report += bench_matvec_cpu(m.data(), x.data(), y.data(), dim);
+            report += "\n";
+            report += bench_matvec_affinity(m.data(), x.data(), y.data(), dim);
+            report += "\n";
+            report += bench_matvec_q4(m.data(), x.data(), dim);
+            report += "\n";
+            report += bench_matmul_cpu();
+            report += "\n";
+        } else {
+            // Reference CPU pour l'ecart GPU, sans les mesures CPU.
+            step("Vulkan seul : reference matvec CPU 1 thread");
+            matvec_cpu(m.data(), x.data(), y.data(), dim, dim, 1);
+        }
+        if (mode != 0) {
+            report += bench_vulkan(m.data(), x.data(), y.data(), dim);
+            report += "\n";
+        }
+        if (mode == 2) {
+            report += bench_opencl_quick();
+        }
+        step("Termine");
     } catch (const std::exception& e) {
         report += fmt("\nException : %s\n", e.what());
     } catch (...) {
         report += "\nException inconnue.\n";
     }
+    g_steps = StepReporter{};
     return env->NewStringUTF(report.c_str());
 }
