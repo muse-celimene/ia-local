@@ -1,4 +1,4 @@
-# ia-local — prototype benchmark v0.2
+# ia-local — prototype benchmark v0.2.1 (diagnostic)
 
 Mesurer sur le Galaxy SM-A715F/DS (Snapdragon 730, Adreno 618, 6 Go RAM)
 ce qui décidera la répartition CPU/GPU du moteur d'inférence :
@@ -33,10 +33,13 @@ NDK 26.1.10909125, CMake 3.22.1, ABI `arm64-v8a` uniquement.
 
 ## Lancer
 
-Bouton **Lancer les benchmarks** : quelques secondes de mesures, puis le
-rapport complet s'affiche (texte sélectionnable, copiable). La température
-batterie est relevée avant et après. Refaire 2–3 fois de suite montre
-l'effet de la chauffe (throttling).
+La v0.2 plantait après le bouton sur l'appareil. La v0.2.1 sépare :
+**CPU seul**, **Vulkan seul**, **Tout**. Avant chaque étape, l'app écrit
+l'étape courante dans ses préférences (commit synchrone) ; si elle plante,
+rouvrir l'app affiche « Plantage précédent après l'étape : X ». Le
+marqueur n'est effacé qu'en fin normale d'un run. Procédure : lancer
+**CPU seul** (récupère les mesures CPU/Q4), copier le rapport, puis
+**Vulkan seul** ; en cas de plantage, rouvrir et noter l'étape affichée.
 
 ## Mesures attendues et lecture
 
@@ -65,5 +68,5 @@ l'effet de la chauffe (throttling).
 
 Résultats v0.1 sur l'appareil : bande passante ~10-11 Go/s, matvec float
 meilleur à 1 thread (6,99 ms, 9,61 Go/s), OpenCL indisponible.
-La v0.2 tranche : decode Q4 CPU vs Adreno Vulkan, coût de soumission GPU
-par token, intérêt du prefill GPU.
+La v0.2 plantait sur l'appareil après le bouton ; la v0.2.1 identifie
+l'étape fautive et récupère les mesures CPU/Q4 séparément.
