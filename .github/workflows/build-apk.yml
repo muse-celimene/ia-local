@@ -7,6 +7,13 @@ on:
 permissions:
   contents: write
 
+# Les uploads web par dossier creent plusieurs commits d'affilee :
+# chaque nouveau run annule le precedent encore en cours, seul le
+# dernier (etat complet) va jusqu'a la release.
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: APK debug
@@ -24,6 +31,25 @@ jobs:
       - name: Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # Cache NDK : sans lui, AGP reinstalle le NDK 26.1.10909125 via
+      # sdkmanager a chaque run (27 min mesurees sur la v0.3).
+      # Meme version que ndkVersion dans build.gradle.
+      - name: Cache NDK
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/26.1.10909125
+          key: ndk-26.1.10909125-${{ runner.os }}
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
       - name: Compiler l'APK debug
         run: gradle assembleDebug --stacktrace
 
@@ -39,7 +65,7 @@ jobs:
       - name: Release APK
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: bench-v0.3
-          name: Benchmark v0.3
-          body: "Prototype benchmark ia-local v0.3 pour Galaxy SM-A715F/DS : Q4 CPU optimise (layout entrelace, SDOT int8, groupe 64 scales fp16, threads epingles gros coeurs), matvec Vulkan coalesce (transposes, vec4, Q4 GPU), soumissions separees anti-watchdog. Aucune permission. Installer, lancer CPU seul puis Vulkan seul, copier les resultats."
+          tag_name: bench-v0.4
+          name: Benchmark v0.4
+          body: "Prototype benchmark ia-local v0.4 pour Galaxy SM-A715F/DS : SDOT multi-lignes (2/4 lignes par thread, activations int8 reutilisees, nibbles signes, prefetch variante), SDOT g32 scales fp16, matvec Vulkan split-K float vec4 et Q4 (8/16 partiels, reduction separee). Aucune permission. Installer, lancer CPU seul puis Vulkan seul, copier les resultats."
           files: build/outputs/apk/debug/*.apk
