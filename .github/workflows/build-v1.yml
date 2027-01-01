@@ -1,0 +1,74 @@
+name: Build APK v1
+
+# A placer a la racine du depot (.github/workflows/build-v1.yml),
+# le projet Android vivant dans android/. Les uploads web par
+# dossier creent plusieurs commits : chaque nouveau run annule le
+# precedent, seul le dernier va jusqu'a la release.
+on:
+  push:
+    paths:
+      - 'android/**'
+      - '.github/workflows/build-v1.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-v1-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: APK v1 debug
+    runs-on: ubuntu-latest
+    steps:
+      - name: Recuperer le code
+        uses: actions/checkout@v4
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Cache NDK
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/26.1.10909125
+          key: ndk-26.1.10909125-${{ runner.os }}
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Compiler l'APK debug
+        working-directory: android
+        run: gradle assembleDebug --stacktrace
+
+      - name: Publier l'APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ia-local-v1-apk
+          path: android/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      # Release : APK uniquement. Le pack modele (1,08 Go) est
+      # livre separement et choisi dans l'app via le selecteur de
+      # fichiers, apres verification taille + SHA-256.
+      - name: Release APK v1
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0
+          name: ia-local v1.0
+          body: "ia-local v1.0 : chat 100 % local Luth-1.7B Q4 sur Galaxy SM-A715F/DS. Aucune permission. Le pack modele luth-1.7b-q4.ialocal (1 075 796 352 octets, SHA-256 6e11065e0ab07bf595d65decf996fd47dcd810967769b392da405f61fa328f40) se choisit dans l'app via le selecteur de fichiers ; il n'est pas dans l'APK."
+          files: android/build/outputs/apk/debug/*.apk
