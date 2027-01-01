@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -33,3 +33,13 @@ jobs:
           name: ia-local-bench-apk
           path: build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
+      # Release publique : lien direct de telechargement de l'APK
+      # pour installation sur le telephone, sans connexion GitHub.
+      - name: Release APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: bench-v0.1
+          name: Benchmark v0.1
+          body: Prototype benchmark ia-local (CPU NEON vs Adreno 618) pour Galaxy SM-A715F/DS. Installer l'APK, lancer, appuyer sur Lancer les benchmarks, copier les resultats.
+          files: build/outputs/apk/debug/*.apk
