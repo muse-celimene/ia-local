@@ -1,5 +1,6 @@
 # Convertit des binaires SPIR-V (.spv, produits par glslc) en header C++.
 # Usage : cmake -DOUTPUT=... -DMATVEC=... -DMATMUL=... -DTRIVIAL=...
+#         -DMATVEC_COAL=... -DMATVEC_COAL4=... -DMATVEC_Q4=...
 #         -P spv_to_header.cmake
 # Echec propre si un fichier est absent, tronque ou n'a pas le magic
 # SPIR-V : mieux vaut un build rouge qu'un shader invalide sur l'appareil.
@@ -49,9 +50,13 @@ endfunction()
 spv_array("${MATVEC}" kMatvecSpv matvec_text)
 spv_array("${MATMUL}" kMatmulSpv matmul_text)
 spv_array("${TRIVIAL}" kTrivialSpv trivial_text)
+spv_array("${MATVEC_COAL}" kMatvecCoalSpv matvec_coal_text)
+spv_array("${MATVEC_COAL4}" kMatvecCoal4Spv matvec_coal4_text)
+spv_array("${MATVEC_Q4}" kMatvecQ4Spv matvec_q4_text)
 
 file(WRITE "${OUTPUT}"
 "// GENERE AU BUILD par glslc (NDK Android) depuis matvec.comp,\n"
 "// matmul.comp, trivial.comp. Ne pas editer : voir CMakeLists.txt.\n"
 "#pragma once\n#include <cstdint>\n#include <cstddef>\n"
-"${matvec_text}${matmul_text}${trivial_text}")
+"${matvec_text}${matmul_text}${trivial_text}"
+"${matvec_coal_text}${matvec_coal4_text}${matvec_q4_text}")

@@ -1,0 +1,20 @@
+#version 450
+// Matvec coalesce (v0.3) : poids transposes Mt[col * 4096 + row].
+// Les invocations consecutives (row, row+1, ...) lisent des adresses
+// consecutives pour un meme col : lectures coalescees, contrairement
+// au matvec naif (chaque invocation lit sa ligne, stride 16 Ko entre
+// lanes). x[col] est un broadcast (meme valeur pour tout le workgroup).
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer MT { float mt[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer Y { float y[]; };
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= 4096u) return;
+    float sum = 0.0;
+    for (uint j = 0u; j < 4096u; ++j) {
+        sum += mt[j * 4096u + row] * x[j];
+    }
+    y[row] = sum;
+}

@@ -1,0 +1,19 @@
+#version 450
+// Matvec coalesce vec4 (v0.3) : poids transposes et groupes par 4
+// lignes, Mt4[col * 1024 + row4] est un vec4 (lignes 4*row4..4*row4+3).
+// Chaque invocation calcule 4 sorties, lectures de 16 octets coalescees
+// entre lanes consecutives, 4 FMA par chargement.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer MT { vec4 mt[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer Y { vec4 y[]; };
+
+void main() {
+    uint row4 = gl_GlobalInvocationID.x;
+    if (row4 >= 1024u) return;
+    vec4 sum = vec4(0.0);
+    for (uint j = 0u; j < 4096u; ++j) {
+        sum += mt[j * 1024u + row4] * x[j];
+    }
+    y[row4] = sum;
+}

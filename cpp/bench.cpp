@@ -1,4 +1,4 @@
-// ia-local, prototype benchmark v0.2.2 (diagnostic).
+// ia-local, prototype benchmark v0.3.
 //
 // Objectif : mesurer sur le telephone cible (Galaxy SM-A715F/DS,
 // Snapdragon 730, Adreno 618, 6 Go RAM) ce qui decidera la repartition
@@ -13,9 +13,17 @@
 // meilleur a 1 thread, OpenCL bloque par Android) :
 //   5. matvec float 1 thread epingle sur un gros coeur
 //   6. matvec Q4 groupes de 32, dequantification NEON (decode reel)
-//   7. GPU Vulkan compute (dlopen "libvulkan.so", SPIR-V embarque) :
-//      matvec et matmul, kernel seul et soumission par iteration,
-//      OpenCL reduit a un constat rapide
+//   7. GPU Vulkan compute (dlopen "libvulkan.so", SPIR-V glslc) :
+//      matvec et matmul, OpenCL reduit a un constat rapide
+// v0.3 (apres mesures v0.2.2 : Q4 CPU 7,80 ms limite dequantification,
+// matvec GPU naif 40,71 ms non coalesce, DEVICE_LOST watchdog sur
+// 50 dispatchs en une soumission ~2 s) :
+//   8. Q4 CPU optimise : layout nibbles entrelace, correction -8 par
+//      sommes de x precalculees, 4 accumulateurs, prefetch, variante
+//      SDOT int8 (dotprod) si le CPU le declare, variante groupe 64
+//      scales fp16, threads epingles sur les gros coeurs
+//   9. Matvec Vulkan coalesce (poids transposes, vec4, Q4 GPU),
+//      soumissions separees anti-watchdog (< ~200 ms GPU/soumission)
 //
 // Code defensif : toute erreur est rapportee dans le texte retourne,
 // rien ne doit crasher. OpenCL est declare a la main (pas de header
@@ -46,6 +54,9 @@
 #include <dlfcn.h>
 #include <cerrno>
 #include <sched.h>
+#if defined(__linux__) || defined(__ANDROID__)
+#include <sys/auxv.h>
+#endif
 
 // SPIR-V : genere au build par le glslc du NDK depuis les .comp
 // (voir CMakeLists.txt). Le header embarque corrige n'est qu'un
@@ -567,20 +578,396 @@ void matvec_q4_cpu(const Q4Matrix& q, const float* x, float* y, int threads) {
     });
 }
 
+
+// ------------------------------------------------------------------
+// 6b. Matvec Q4 CPU optimise (v0.3)
+// ------------------------------------------------------------------
+// L'ancien kernel (dot_row_q4) est limite par la dequantification :
+// zip pour reordonner les nibbles, scale multipliee par element,
+// un seul accumulateur FMA (latence), reduction horizontale par
+// groupe. Mesure v0.2.1 : 7,80 ms a 2 threads, 1,34 Go/s de poids,
+// alors que le plancher memoire est ~0,95 ms (10,5 Mo a 11 Go/s).
+//
+// Layout entrelace : dans chaque bloc de 32 colonnes, l'octet b
+// (0..15) contient en nibble bas la colonne (b<8 ? b : 16+b-8) et en
+// nibble haut la colonne (b<8 ? b+8 : 24+b-8). Le vecteur des nibbles
+// bas donne donc les colonnes [0..7, 16..23], celui des hauts
+// [8..15, 24..31] : aucun zip, elargissement direct.
+// La correction -8 est repliee : somme_g scale_g*(dot(q,x) - 8*sum(x_g))
+// avec sum(x_g) precalcule une fois par matvec, pas par ligne.
+// 4 accumulateurs vectoriels independants (latence FMA), reduction
+// horizontale une seule fois par ligne, prefetch de la ligne suivante.
+//
+// Variante SDOT : activations quantifiees int8 par groupe de 32
+// (scale_x = max|x|/127), poids (q-8) en int8, produit scalaire par
+// vdotq_s32 (16 MAC/instruction, FEAT_DotProd). Detection runtime
+// via getauxval(AT_HWCAP) ; sans dotprod, repli sur le kernel float.
+// C'est la technique des moteurs reels (activations int8).
+//
+// Variante groupe 64 + scales fp16 : moitie moins de scales, stockees
+// en demi-precision (2 octets) : 8,91 Mo au lieu de 10,49 Mo.
+
+struct Q4OptMatrix {
+    std::vector<uint8_t> packed;   // layout entrelace, dim*dim/2 octets
+    std::vector<float> scales;     // si !fp16_scales
+    std::vector<uint16_t> scales16;  // si fp16_scales
+    int64_t dim = 0;
+    int64_t group = 32;
+    bool fp16_scales = false;
+    double weight_bytes() const {
+        return static_cast<double>(packed.size()) +
+               (fp16_scales ? scales16.size() * 2.0
+                            : scales.size() * sizeof(float));
+    }
+};
+
+uint16_t float_to_half(float f) {
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int exp = static_cast<int>((bits >> 23) & 0xFFu) - 112;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp <= 0) return static_cast<uint16_t>(sign);  // flush denormaux
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) |
+                                 (mant >> 13));
+}
+
+float half_to_float(uint16_t h) {
+    uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits;
+    if (exp == 0) {
+        bits = sign;  // zero / denormal flush (scales >> 0 ici)
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+bool quantize_q4_opt(const float* m, int64_t dim, int64_t group,
+                     bool fp16_scales, Q4OptMatrix& q) {
+    q.dim = dim;
+    q.group = group;
+    q.fp16_scales = fp16_scales;
+    const int64_t groups = dim / group;
+    try {
+        q.packed.assign(static_cast<size_t>(dim * dim / 2), 0);
+        if (fp16_scales) {
+            q.scales16.assign(static_cast<size_t>(dim * groups), 0);
+        } else {
+            q.scales.assign(static_cast<size_t>(dim * groups), 0.0f);
+        }
+    } catch (...) {
+        return false;
+    }
+    std::vector<uint8_t> qv(static_cast<size_t>(group));
+    for (int64_t i = 0; i < dim; ++i) {
+        const float* row = m + i * dim;
+        for (int64_t g = 0; g < groups; ++g) {
+            float max_abs = 0.0f;
+            for (int64_t j = 0; j < group; ++j) {
+                max_abs = std::max(max_abs, std::fabs(row[g * group + j]));
+            }
+            float scale = max_abs > 0.0f ? max_abs / 7.0f : 1.0f;
+            if (fp16_scales) {
+                q.scales16[static_cast<size_t>(i * groups + g)] =
+                    float_to_half(scale);
+            } else {
+                q.scales[static_cast<size_t>(i * groups + g)] = scale;
+            }
+            for (int64_t j = 0; j < group; ++j) {
+                int t = static_cast<int>(std::lround(row[g * group + j] / scale)) + 8;
+                qv[static_cast<size_t>(j)] =
+                    static_cast<uint8_t>(std::max(0, std::min(15, t)));
+            }
+            // Repack entrelace par sous-blocs de 32.
+            uint8_t* dst = q.packed.data() + i * (dim / 2) + g * (group / 2);
+            for (int64_t sub = 0; sub < group / 32; ++sub) {
+                const uint8_t* src = qv.data() + sub * 32;
+                uint8_t* d = dst + sub * 16;
+                for (int b = 0; b < 16; ++b) {
+                    int lo_col = (b < 8) ? b : 16 + (b - 8);
+                    int hi_col = (b < 8) ? b + 8 : 24 + (b - 8);
+                    d[b] = static_cast<uint8_t>(src[lo_col] | (src[hi_col] << 4));
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// Valeur q (0..15) d'une colonne, layout entrelace. Controle scalaire.
+inline int q4_opt_at(const Q4OptMatrix& q, int64_t row, int64_t col) {
+    int64_t group = q.group;
+    int64_t g = col / group;
+    int64_t in = col % group;
+    int64_t sub = in / 32;
+    int64_t c = in % 32;
+    int b, hi;
+    if (c < 8)       { b = static_cast<int>(c);      hi = 0; }
+    else if (c < 16) { b = static_cast<int>(c - 8);  hi = 1; }
+    else if (c < 24) { b = static_cast<int>(c - 8);  hi = 0; }
+    else             { b = static_cast<int>(c - 16); hi = 1; }
+    uint8_t byte = q.packed[static_cast<size_t>(
+        row * (q.dim / 2) + g * (group / 2) + sub * 16 + b)];
+    return hi ? (byte >> 4) : (byte & 0x0F);
+}
+
+inline float q4_opt_scale(const Q4OptMatrix& q, int64_t idx) {
+    return q.fp16_scales ? half_to_float(q.scales16[static_cast<size_t>(idx)])
+                         : q.scales[static_cast<size_t>(idx)];
+}
+
+// Sommes de x par groupe de 32 (correction -8 repliee).
+std::vector<float> group_sums_x(const float* x, int64_t dim, int64_t group) {
+    std::vector<float> sums(static_cast<size_t>(dim / group), 0.0f);
+    for (int64_t g = 0; g < dim / group; ++g) {
+        double s = 0.0;
+        for (int64_t j = 0; j < group; ++j) s += x[g * group + j];
+        sums[static_cast<size_t>(g)] = static_cast<float>(s);
+    }
+    return sums;
+}
+
+#if IA_HAVE_NEON
+inline float32x4_t widen_u8_lo(uint8x8_t v) {
+    return vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(v))));
+}
+inline float32x4_t widen_u8_hi(uint8x8_t v) {
+    return vcvtq_f32_u32(vmovl_u16(vget_high_u16(vmovl_u8(v))));
+}
+#endif
+
+inline float dot_row_q4_opt(const Q4OptMatrix& q, int64_t row,
+                            const float* x, const float* x_sums) {
+    const int64_t dim = q.dim;
+    const int64_t group = q.group;
+    const int64_t groups = dim / group;
+    float total = 0.0f;
+#if IA_HAVE_NEON
+    const uint8_t* packed_row = q.packed.data() + row * (dim / 2);
+    float32x4_t acc_total = vdupq_n_f32(0.0f);
+    for (int64_t g = 0; g < groups; ++g) {
+        const uint8_t* p = packed_row + g * (group / 2);
+        const float* xg = x + g * group;
+        float32x4_t a0 = vdupq_n_f32(0.0f);
+        float32x4_t a1 = vdupq_n_f32(0.0f);
+        float32x4_t a2 = vdupq_n_f32(0.0f);
+        float32x4_t a3 = vdupq_n_f32(0.0f);
+        for (int64_t sub = 0; sub < group / 32; ++sub) {
+            uint8x16_t bytes = vld1q_u8(p + sub * 16);
+            uint8x16_t lo = vandq_u8(bytes, vdupq_n_u8(0x0F));
+            uint8x16_t hi = vshrq_n_u8(bytes, 4);
+            const float* xs = xg + sub * 32;
+            // lo bas = cols 0..7, hi bas = 8..15, lo haut = 16..23,
+            // hi haut = 24..31 (layout entrelace).
+            a0 = vfmaq_f32(a0, widen_u8_lo(vget_low_u8(lo)),  vld1q_f32(xs));
+            a1 = vfmaq_f32(a1, widen_u8_hi(vget_low_u8(lo)),  vld1q_f32(xs + 4));
+            a2 = vfmaq_f32(a2, widen_u8_lo(vget_low_u8(hi)),  vld1q_f32(xs + 8));
+            a3 = vfmaq_f32(a3, widen_u8_hi(vget_low_u8(hi)),  vld1q_f32(xs + 12));
+            a0 = vfmaq_f32(a0, widen_u8_lo(vget_high_u8(lo)), vld1q_f32(xs + 16));
+            a1 = vfmaq_f32(a1, widen_u8_hi(vget_high_u8(lo)), vld1q_f32(xs + 20));
+            a2 = vfmaq_f32(a2, widen_u8_lo(vget_high_u8(hi)), vld1q_f32(xs + 24));
+            a3 = vfmaq_f32(a3, widen_u8_hi(vget_high_u8(hi)), vld1q_f32(xs + 28));
+        }
+        float scale = q4_opt_scale(q, row * groups + g);
+        float32x4_t gvec = vaddq_f32(vaddq_f32(a0, a1), vaddq_f32(a2, a3));
+        acc_total = vfmaq_n_f32(acc_total, gvec, scale);
+        total -= scale * 8.0f * x_sums[g];
+    }
+    total += vaddvq_f32(acc_total);
+#else
+    for (int64_t g = 0; g < groups; ++g) {
+        double acc = 0.0;
+        for (int64_t j = 0; j < group; ++j) {
+            acc += q4_opt_at(q, row, g * group + j) * x[g * group + j];
+        }
+        float scale = q4_opt_scale(q, row * groups + g);
+        total += static_cast<float>(scale * (acc - 8.0 * x_sums[g]));
+    }
+#endif
+    return total;
+}
+
+// --- Variante SDOT int8 ---
+struct XQuant {
+    std::vector<int8_t> q;      // layout permute comme les nibbles bas/hauts
+    std::vector<float> scales;  // par groupe de 32
+    int64_t dim = 0;
+};
+
+bool quantize_x_int8(const float* x, int64_t dim, XQuant& xq) {
+    xq.dim = dim;
+    try {
+        xq.q.assign(static_cast<size_t>(dim), 0);
+        xq.scales.assign(static_cast<size_t>(dim / 32), 0.0f);
+    } catch (...) {
+        return false;
+    }
+    for (int64_t g = 0; g < dim / 32; ++g) {
+        float max_abs = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            max_abs = std::max(max_abs, std::fabs(x[g * 32 + j]));
+        }
+        float scale = max_abs > 0.0f ? max_abs / 127.0f : 1.0f;
+        xq.scales[static_cast<size_t>(g)] = scale;
+        int8_t tmp[32];
+        for (int j = 0; j < 32; ++j) {
+            int t = static_cast<int>(std::lround(x[g * 32 + j] / scale));
+            tmp[j] = static_cast<int8_t>(std::max(-127, std::min(127, t)));
+        }
+        // Permutation : [0..7, 16..23, 8..15, 24..31] pour aligner sur
+        // les vecteurs nibbles bas (16) puis hauts (16).
+        int8_t* dst = xq.q.data() + g * 32;
+        std::memcpy(dst, tmp, 8);
+        std::memcpy(dst + 8, tmp + 16, 8);
+        std::memcpy(dst + 16, tmp + 8, 8);
+        std::memcpy(dst + 24, tmp + 24, 8);
+    }
+    return true;
+}
+
+bool cpu_has_dotprod() {
+#if defined(__aarch64__) && (defined(__linux__) || defined(__ANDROID__))
+    // HWCAP_ASIMDDP = 1 << 20 sur aarch64.
+    return (getauxval(AT_HWCAP) & (1UL << 20)) != 0;
+#else
+    return false;
+#endif
+}
+
+#if IA_HAVE_NEON
+__attribute__((target("+dotprod")))
+inline float dot_row_q4_sdot(const Q4OptMatrix& q, int64_t row,
+                             const XQuant& xq) {
+    const int64_t dim = q.dim;
+    const int64_t group = q.group;  // 32 ou 64, x quantifie par 32
+    const int64_t groups = dim / group;
+    const uint8_t* packed_row = q.packed.data() + row * (dim / 2);
+    float total = 0.0f;
+    for (int64_t g = 0; g < groups; ++g) {
+        const uint8_t* p = packed_row + g * (group / 2);
+        float scale = q4_opt_scale(q, row * groups + g);
+        for (int64_t sub = 0; sub < group / 32; ++sub) {
+            uint8x16_t bytes = vld1q_u8(p + sub * 16);
+            int8x16_t lo = vreinterpretq_s8_u8(
+                vsubq_u8(vandq_u8(bytes, vdupq_n_u8(0x0F)), vdupq_n_u8(8)));
+            int8x16_t hi = vreinterpretq_s8_u8(
+                vsubq_u8(vshrq_n_u8(bytes, 4), vdupq_n_u8(8)));
+            const int8_t* xg = xq.q.data() + (g * (group / 32) + sub) * 32;
+            int32x4_t acc = vdupq_n_s32(0);
+            acc = vdotq_s32(acc, lo, vld1q_s8(xg));
+            acc = vdotq_s32(acc, hi, vld1q_s8(xg + 16));
+            float sx = xq.scales[static_cast<size_t>(g * (group / 32) + sub)];
+            total += scale * sx * static_cast<float>(vaddvq_s32(acc));
+        }
+    }
+    return total;
+}
+#else
+inline float dot_row_q4_sdot(const Q4OptMatrix& q, int64_t row,
+                             const XQuant& xq) {
+    // Repli scalaire (hote de validation) : meme arithmetique int8.
+    const int64_t dim = q.dim;
+    const int64_t group = q.group;
+    const int64_t groups = dim / group;
+    float total = 0.0f;
+    for (int64_t g = 0; g < groups; ++g) {
+        double acc = 0.0;
+        for (int64_t sub = 0; sub < group / 32; ++sub) {
+            int32_t s = 0;
+            for (int j = 0; j < 32; ++j) {
+                int col = static_cast<int>(g * group + sub * 32 + j);
+                int perm = (j < 8) ? j : (j < 16) ? j + 8 : (j < 24) ? j - 8 : j;
+                int8_t xv = xq.q[static_cast<size_t>(
+                    (g * (group / 32) + sub) * 32 + perm)];
+                s += (q4_opt_at(q, row, col) - 8) * xv;
+            }
+            acc += s * xq.scales[static_cast<size_t>(g * (group / 32) + sub)];
+        }
+        total += q4_opt_scale(q, row * groups + g) * static_cast<float>(acc);
+    }
+    return total;
+}
+#endif
+
+// Gros coeurs tries par frequence max decroissante.
+std::vector<int> big_cores() {
+    unsigned cores = std::thread::hardware_concurrency();
+    std::vector<std::pair<int, int>> freq;  // (khz, cpu)
+    for (unsigned cpu = 0; cpu < cores; ++cpu) {
+        int khz = read_cpu_max_freq_khz(static_cast<int>(cpu));
+        if (khz > 0) freq.emplace_back(khz, static_cast<int>(cpu));
+    }
+    std::sort(freq.begin(), freq.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::vector<int> out;
+    for (auto& p : freq) out.push_back(p.second);
+    return out;
+}
+
+// parallel_for avec epinglage : thread t sur cpus[t] si disponible.
+template <typename F>
+void parallel_for_pinned(int64_t n, int threads,
+                         const std::vector<int>& cpus, F&& fn) {
+    auto pin = [&](int t) {
+        if (t < static_cast<int>(cpus.size())) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(cpus[static_cast<size_t>(t)], &set);
+            sched_setaffinity(0, sizeof(set), &set);
+        }
+    };
+    if (threads <= 1 || n <= 1) {
+        cpu_set_t original;
+        CPU_ZERO(&original);
+        bool have = sched_getaffinity(0, sizeof(original), &original) == 0;
+        pin(0);
+        fn(0, n);
+        if (have) sched_setaffinity(0, sizeof(original), &original);
+        return;
+    }
+    std::vector<std::thread> pool;
+    int64_t chunk = (n + threads - 1) / threads;
+    for (int t = 1; t < threads; ++t) {
+        int64_t begin = chunk * t;
+        int64_t end = std::min(n, begin + chunk);
+        if (begin >= end) break;
+        pool.emplace_back([&, t, begin, end]() {
+            pin(t);
+            fn(begin, end);
+        });
+    }
+    cpu_set_t original;
+    CPU_ZERO(&original);
+    bool have = sched_getaffinity(0, sizeof(original), &original) == 0;
+    pin(0);
+    fn(0, std::min(n, chunk));
+    if (have) sched_setaffinity(0, sizeof(original), &original);
+    for (auto& th : pool) th.join();
+}
+
 std::string bench_matvec_q4(const float* m, const float* x, int64_t dim) {
     std::string out = fmt(
-        "== Matvec %lldx%lld Q4 groupes de 32 (decode reel) ==\n",
+        "== Matvec %lldx%lld Q4 (decode reel) ==\n",
         static_cast<long long>(dim), static_cast<long long>(dim));
     Q4Matrix q;
-    step("CPU Q4 quantification");
+    step("CPU Q4 quantification (ancien layout)");
     if (!quantize_q4(m, dim, q)) {
         return out + "  allocation Q4 impossible, test saute\n";
     }
     const double weight_bytes = static_cast<double>(q.packed.size()) +
                                 q.scales.size() * sizeof(float);
-    out += fmt("  poids quantifies %.2f Mo (float : %.0f Mo), NEON %s\n",
+    out += fmt("  poids g32 %.2f Mo (float : %.0f Mo), NEON %s, dotprod %s\n",
                weight_bytes / 1e6, dim * dim * sizeof(float) / 1e6,
-               IA_HAVE_NEON ? "oui" : "non");
+               IA_HAVE_NEON ? "oui" : "non",
+               cpu_has_dotprod() ? "oui" : "non");
 
     std::vector<float> y(static_cast<size_t>(dim), 0.0f);
     // Reference : dequantification scalaire complete, une fois.
@@ -599,29 +986,114 @@ std::string bench_matvec_q4(const float* m, const float* x, int64_t dim) {
         }
         y_ref[static_cast<size_t>(i)] = static_cast<float>(s);
     }
-
-    const int reps = 50;
+    auto max_diff_vs = [&](const std::vector<float>& ref) {
+        double d = 0.0;
+        for (int64_t i = 0; i < dim; ++i) {
+            d = std::max(d, std::fabs(static_cast<double>(y[static_cast<size_t>(i)]) -
+                                      ref[static_cast<size_t>(i)]));
+        }
+        return d;
+    };
     const double flops = 2.0 * dim * dim;
-    for (int threads : {1, 2, 4}) {
-        step(fmt("CPU matvec Q4 %d thread(s)", threads).c_str());
-        matvec_q4_cpu(q, x, y.data(), threads);  // echauffement
-        auto t0 = Clock::now();
-        for (int r = 0; r < reps; ++r) matvec_q4_cpu(q, x, y.data(), threads);
-        double dt = seconds_since(t0);
-        out += fmt("  CPU Q4 %d thread(s) : %6.2f ms/token, %6.2f Go/s poids,"
+    auto report = [&](const char* label, int threads, double dt, int reps,
+                      double bytes) {
+        out += fmt("  %-34s %d thread(s) : %6.2f ms/token, %6.2f Go/s poids,"
                    " %6.2f GFLOPS\n",
-                   threads, dt * 1e3 / reps, weight_bytes * reps / dt / 1e9,
+                   label, threads, dt * 1e3 / reps, bytes * reps / dt / 1e9,
                    flops * reps / dt / 1e9);
+    };
+
+    // Ancien kernel : reference de controle (v0.2.1 : 7,80 ms a 2 thr).
+    {
+        const int reps = 30;
+        for (int threads : {1, 2}) {
+            step(fmt("CPU matvec Q4 ancien %d thread(s)", threads).c_str());
+            matvec_q4_cpu(q, x, y.data(), threads);
+            auto t0 = Clock::now();
+            for (int r = 0; r < reps; ++r) matvec_q4_cpu(q, x, y.data(), threads);
+            report("Q4 ancien (reference)", threads, seconds_since(t0), reps,
+                   weight_bytes);
+        }
+        out += fmt("  (controle ancien : ecart max vs reference %.5f)\n",
+                   max_diff_vs(y_ref));
     }
-    double checksum = 0.0;
-    double max_diff = 0.0;
-    for (int64_t i = 0; i < dim; ++i) {
-        checksum += y[static_cast<size_t>(i)];
-        max_diff = std::max(max_diff, std::fabs(
-            static_cast<double>(y[static_cast<size_t>(i)]) - y_ref[static_cast<size_t>(i)]));
+
+    // Kernels optimises, epingles sur les gros coeurs.
+    std::vector<int> cpus = big_cores();
+    if (cpus.size() >= 2) {
+        out += fmt("  gros coeurs : cpu%d, cpu%d\n", cpus[0], cpus[1]);
+    } else {
+        out += "  frequences illisibles : threads non epingles\n";
     }
-    out += fmt("  (controle : somme y = %.3f, ecart max vs reference %.5f)\n",
-               checksum, max_diff);
+    XQuant xq;
+    step("CPU Q4 quantification x int8");
+    bool have_xq = quantize_x_int8(x, dim, xq);
+    const bool use_sdot = have_xq && cpu_has_dotprod();
+
+    struct Variant { const char* label; int64_t group; bool fp16; bool sdot; };
+    const Variant variants[] = {
+        {"Q4 opt float g32 entrelace", 32, false, false},
+        {"Q4 opt SDOT int8 g32", 32, false, true},
+        {"Q4 opt SDOT int8 g64 scales fp16", 64, true, true},
+        {"Q4 opt float g64 scales fp16", 64, true, false},
+    };
+    for (const Variant& v : variants) {
+        if (v.sdot && !use_sdot) {
+            out += fmt("  %-34s saute (dotprod absent)\n", v.label);
+            continue;
+        }
+        Q4OptMatrix qo;
+        step(fmt("CPU Q4 quantification %s", v.label).c_str());
+        if (!quantize_q4_opt(m, dim, v.group, v.fp16, qo)) {
+            out += fmt("  %-34s allocation impossible\n", v.label);
+            continue;
+        }
+        std::vector<float> x_sums = group_sums_x(x, dim, v.group);
+        auto run = [&](int threads) {
+            parallel_for_pinned(dim, threads, cpus,
+                                [&](int64_t begin, int64_t end) {
+                for (int64_t i = begin; i < end; ++i) {
+                    if (i + 4 < end) {
+                        __builtin_prefetch(
+                            qo.packed.data() + (i + 4) * (dim / 2), 0, 1);
+                    }
+                    y[static_cast<size_t>(i)] = v.sdot
+                        ? dot_row_q4_sdot(qo, i, xq)
+                        : dot_row_q4_opt(qo, i, x, x_sums.data());
+                }
+            });
+        };
+        const int reps = 100;
+        for (int threads : {1, 2}) {
+            step(fmt("CPU matvec %s %d thread(s) epingle(s)", v.label,
+                     threads).c_str());
+            run(threads);  // echauffement
+            auto t0 = Clock::now();
+            for (int r = 0; r < reps; ++r) run(threads);
+            report(v.label, threads, seconds_since(t0), reps,
+                   qo.weight_bytes());
+        }
+        // Controle : g32 contre la reference g32 ; g64 contre sa propre
+        // dequantification scalaire (quantification differente).
+        double diff;
+        if (v.group == 32) {
+            diff = max_diff_vs(y_ref);
+        } else {
+            std::vector<float> ref64(static_cast<size_t>(dim), 0.0f);
+            for (int64_t i = 0; i < dim; ++i) {
+                double s = 0.0;
+                for (int64_t col = 0; col < dim; ++col) {
+                    float scale = q4_opt_scale(qo, i * (dim / v.group) +
+                                                   col / v.group);
+                    s += (q4_opt_at(qo, i, col) - 8) * scale * x[col];
+                }
+                ref64[static_cast<size_t>(i)] = static_cast<float>(s);
+            }
+            diff = max_diff_vs(ref64);
+        }
+        out += fmt("  (controle %s : ecart max %.5f, poids %.2f Mo)\n",
+                   v.label, diff, qo.weight_bytes() / 1e6);
+    }
     return out;
 }
 
@@ -1015,20 +1487,26 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     char device_name[257] = {0};
     std::memcpy(device_name, props + 20, 256);
     // limits commence a 296 (alignement 8 apres l'en-tete de 292) ;
-    // dans VkPhysicalDeviceLimits : maxComputeSharedMemorySize a +212,
-    // maxComputeWorkGroupCount[3] a +216, Invocations a +228,
-    // maxComputeWorkGroupSize[3] a +232.
-    uint32_t wg_invocations, wg_size[3], shared_mem;
-    std::memcpy(&shared_mem, props + 296 + 212, 4);
-    std::memcpy(&wg_invocations, props + 296 + 228, 4);
-    std::memcpy(wg_size, props + 296 + 232, 12);
+    // dans VkPhysicalDeviceLimits (compte champ par champ, les deux
+    // u64 bufferImageGranularity/sparseAddressSpaceSize a +48/+56) :
+    // maxComputeSharedMemorySize a +216, maxComputeWorkGroupCount[3]
+    // a +220, maxComputeWorkGroupInvocations a +232,
+    // maxComputeWorkGroupSize[3] a +236. (v0.2.2 lisait +212/+228/+232,
+    // d'ou "shared memory 72 o" = maxFragmentCombinedOutputResources.)
+    uint32_t wg_invocations, wg_count[3], wg_size[3], shared_mem;
+    std::memcpy(&shared_mem, props + 296 + 216, 4);
+    std::memcpy(wg_count, props + 296 + 220, 12);
+    std::memcpy(&wg_invocations, props + 296 + 232, 4);
+    std::memcpy(wg_size, props + 296 + 236, 12);
     out += fmt("  peripherique : %s (type %u)\n", device_name, device_type);
     out += fmt("  API Vulkan %u.%u.%u, driver 0x%08x\n",
                api_version >> 22, (api_version >> 12) & 0x3FF,
                api_version & 0xFFF, driver_version);
-    out += fmt("  workgroup max %ux%ux%u, invocations max %u, "
-               "shared memory %u o\n",
-               wg_size[0], wg_size[1], wg_size[2], wg_invocations, shared_mem);
+    out += fmt("  workgroup size max %ux%ux%u, count max %ux%ux%u, "
+               "invocations max %u, shared memory %u o\n",
+               wg_size[0], wg_size[1], wg_size[2],
+               wg_count[0], wg_count[1], wg_count[2],
+               wg_invocations, shared_mem);
 
     // Famille de files compute.
     uint32_t family_count = 0;
@@ -1095,7 +1573,9 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     VkDescriptorSetLayout set_layout = 0;
     VkPipelineLayout pipeline_layout = 0;
     VkShaderModule module_trivial = 0, module_matvec = 0, module_matmul = 0;
+    VkShaderModule module_coal = 0, module_coal4 = 0, module_q4 = 0;
     VkPipeline pipe_trivial = 0, pipe_matvec = 0, pipe_matmul = 0;
+    VkPipeline pipe_coal = 0, pipe_coal4 = 0, pipe_q4 = 0;
     VkDescriptorPool desc_pool = 0;
     VkCommandPool cmd_pool = 0;
     VkFence fence = 0;
@@ -1105,9 +1585,15 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
         if (cmd_pool) vk.vkDestroyCommandPool(device, cmd_pool, nullptr);
         if (desc_pool) vk.vkDestroyDescriptorPool(device, desc_pool, nullptr);
         if (pipe_trivial) vk.vkDestroyPipeline(device, pipe_trivial, nullptr);
+        if (pipe_coal) vk.vkDestroyPipeline(device, pipe_coal, nullptr);
+        if (pipe_coal4) vk.vkDestroyPipeline(device, pipe_coal4, nullptr);
+        if (pipe_q4) vk.vkDestroyPipeline(device, pipe_q4, nullptr);
         if (pipe_matvec) vk.vkDestroyPipeline(device, pipe_matvec, nullptr);
         if (pipe_matmul) vk.vkDestroyPipeline(device, pipe_matmul, nullptr);
         if (module_trivial) vk.vkDestroyShaderModule(device, module_trivial, nullptr);
+        if (module_coal) vk.vkDestroyShaderModule(device, module_coal, nullptr);
+        if (module_coal4) vk.vkDestroyShaderModule(device, module_coal4, nullptr);
+        if (module_q4) vk.vkDestroyShaderModule(device, module_q4, nullptr);
         if (module_matvec) vk.vkDestroyShaderModule(device, module_matvec, nullptr);
         if (module_matmul) vk.vkDestroyShaderModule(device, module_matmul, nullptr);
         if (pipeline_layout) vk.vkDestroyPipelineLayout(device, pipeline_layout, nullptr);
@@ -1194,9 +1680,10 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
         vk.vkInvalidateMappedMemoryRanges(device, 1, &range);
     };
 
-    // Descriptor set layout : 3 storage buffers, compute.
-    VkDescriptorSetLayoutBinding bindings[3]{};
-    for (int i = 0; i < 3; ++i) {
+    // Descriptor set layout : 4 storage buffers, compute (le 4e sert
+    // au matvec Q4 GPU ; les autres shaders ne l'utilisent pas).
+    VkDescriptorSetLayoutBinding bindings[4]{};
+    for (int i = 0; i < 4; ++i) {
         bindings[i].binding = static_cast<uint32_t>(i);
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         bindings[i].descriptorCount = 1;
@@ -1204,7 +1691,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     }
     VkDescriptorSetLayoutCreateInfo dslci{};
     dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dslci.bindingCount = 3;
+    dslci.bindingCount = 4;
     dslci.pBindings = bindings;
     step("Vulkan vkCreateDescriptorSetLayout");
     err = vk.vkCreateDescriptorSetLayout(device, &dslci, nullptr, &set_layout);
@@ -1253,13 +1740,24 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     err = make_pipeline("matmul", kMatmulSpv, kMatmulSpvSize,
                         module_matmul, pipe_matmul);
     if (err != VK_SUCCESS) return fail("pipeline matmul Vulkan", err);
+#ifdef IA_LOCAL_GENERATED_SPV
+    err = make_pipeline("matvec_coal", kMatvecCoalSpv, kMatvecCoalSpvSize,
+                        module_coal, pipe_coal);
+    if (err != VK_SUCCESS) return fail("pipeline matvec_coal Vulkan", err);
+    err = make_pipeline("matvec_coal4", kMatvecCoal4Spv, kMatvecCoal4SpvSize,
+                        module_coal4, pipe_coal4);
+    if (err != VK_SUCCESS) return fail("pipeline matvec_coal4 Vulkan", err);
+    err = make_pipeline("matvec_q4", kMatvecQ4Spv, kMatvecQ4SpvSize,
+                        module_q4, pipe_q4);
+    if (err != VK_SUCCESS) return fail("pipeline matvec_q4 Vulkan", err);
+#endif
 
     VkDescriptorPoolSize pool_size{};
     pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    pool_size.descriptorCount = 6;
+    pool_size.descriptorCount = 32;
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    dpci.maxSets = 2;
+    dpci.maxSets = 8;
     dpci.poolSizeCount = 1;
     dpci.pPoolSizes = &pool_size;
     step("Vulkan vkCreateDescriptorPool");
@@ -1294,6 +1792,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     auto make_descriptor_set = [&](const VkBufferAlloc& a,
                                    const VkBufferAlloc& b,
                                    const VkBufferAlloc& c,
+                                   const VkBufferAlloc& d,
                                    VkDescriptorSet& set) -> VkResult {
         VkDescriptorSetAllocateInfo dsai{};
         dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -1303,12 +1802,13 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
         step("Vulkan vkAllocateDescriptorSets + vkUpdateDescriptorSets");
         VkResult e = vk.vkAllocateDescriptorSets(device, &dsai, &set);
         if (e != VK_SUCCESS) return e;
-        VkDescriptorBufferInfo infos[3]{};
+        VkDescriptorBufferInfo infos[4]{};
         infos[0].buffer = a.buffer; infos[0].range = VK_WHOLE_SIZE;
         infos[1].buffer = b.buffer; infos[1].range = VK_WHOLE_SIZE;
         infos[2].buffer = c.buffer; infos[2].range = VK_WHOLE_SIZE;
-        VkWriteDescriptorSet writes[3]{};
-        for (int i = 0; i < 3; ++i) {
+        infos[3].buffer = d.buffer; infos[3].range = VK_WHOLE_SIZE;
+        VkWriteDescriptorSet writes[4]{};
+        for (int i = 0; i < 4; ++i) {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             writes[i].dstSet = set;
             writes[i].dstBinding = static_cast<uint32_t>(i);
@@ -1316,7 +1816,7 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
             writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[i].pBufferInfo = &infos[i];
         }
-        vk.vkUpdateDescriptorSets(device, 3, writes, 0, nullptr);
+        vk.vkUpdateDescriptorSets(device, 4, writes, 0, nullptr);
         return VK_SUCCESS;
     };
 
@@ -1325,8 +1825,6 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     auto run_dispatches = [&](VkPipeline pipeline, VkDescriptorSet set,
                               uint32_t gx, uint32_t gy, int reps,
                               double& seconds) -> VkResult {
-        step(fmt("Vulkan dispatch %ux%u x%d (record/submit/wait)",
-                 gx, gy, reps).c_str());
         VkResult re = vk.vkResetCommandBuffer(cmd, 0);
         if (re != VK_SUCCESS) return re;
         VkCommandBufferBeginInfo cbbi{};
@@ -1358,15 +1856,61 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
         auto t0 = Clock::now();
         e = vk.vkQueueSubmit(queue, 1, &submit, fence);
         if (e != VK_SUCCESS) return e;
-        e = vk.vkWaitForFences(device, 1, &fence, 1, 10ULL * 1000 * 1000 * 1000);
+        e = vk.vkWaitForFences(device, 1, &fence, 1, 2ULL * 1000 * 1000 * 1000);
         seconds = seconds_since(t0);
         return e;
     };
 
-    // --- Matvec GPU ---
+    // --- Mesure anti-watchdog (v0.3) ---
+    // v0.2.2 : 50 dispatchs naifs en une soumission (~2 s de GPU) ont
+    // declenche VK_ERROR_DEVICE_LOST (-4), watchdog probable. Ici :
+    // une soumission par dispatch, fence a chaque fois, nombre de
+    // repetitions adapte au premier temps mesure pour viser ~300 ms
+    // de mesure totale, jamais plus d'un dispatch (~<200 ms) par
+    // soumission. En cas d'erreur, la ligne est rapportee et les
+    // mesures deja obtenues sont conservees (fail() garde `out`).
+    auto measure = [&](const char* label, VkPipeline pipeline,
+                       VkDescriptorSet set, uint32_t gx, uint32_t gy,
+                       double bytes, double flops, int max_reps) -> VkResult {
+        step(fmt("Vulkan mesure %s", label).c_str());
+        double sec = 0.0;
+        VkResult e = run_dispatches(pipeline, set, gx, gy, 1, sec);  // warmup
+        if (e != VK_SUCCESS) {
+            out += fmt("  %-28s erreur %d des l'echauffement\n", label, e);
+            return e;
+        }
+        int reps = max_reps;
+        if (sec > 0.0) {
+            reps = static_cast<int>(0.30 / sec);
+            reps = std::max(3, std::min(max_reps, reps));
+        }
+        double total = 0.0;
+        int done = 0;
+        for (int r = 0; r < reps; ++r) {
+            e = run_dispatches(pipeline, set, gx, gy, 1, sec);
+            if (e != VK_SUCCESS) {
+                out += fmt("  %-28s erreur %d apres %d dispatch(s) OK"
+                           " (%.2f ms/token avant erreur)\n",
+                           label, e, done,
+                           done ? total * 1e3 / done : 0.0);
+                return e;
+            }
+            total += sec;
+            ++done;
+        }
+        double ms = total * 1e3 / done;
+        out += fmt("  %-28s %6.2f ms/token, %6.2f Go/s, %6.2f GFLOPS"
+                   " (%d soumissions separees)\n",
+                   label, ms, bytes / (total / done) / 1e9,
+                   flops / (total / done) / 1e9, done);
+        return VK_SUCCESS;
+    };
+
+    // --- Matvec GPU naif (reference v0.2.2 : 40,71 ms) ---
     const VkDeviceSize mat_bytes =
         static_cast<VkDeviceSize>(dim) * dim * sizeof(float);
     const VkDeviceSize vec_bytes = static_cast<VkDeviceSize>(dim) * sizeof(float);
+    const double mat_flops = 2.0 * dim * dim;
     VkBufferAlloc buf_m, buf_x, buf_y;
     err = make_buffer(mat_bytes, buf_m);
     if (err == VK_SUCCESS) err = make_buffer(vec_bytes, buf_x);
@@ -1385,42 +1929,130 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
                buf_m.coherent ? "coherente" : "non coherente");
 
     VkDescriptorSet set_vec = 0;
-    err = make_descriptor_set(buf_m, buf_x, buf_y, set_vec);
+    err = make_descriptor_set(buf_m, buf_x, buf_y, buf_y, set_vec);
     if (err != VK_SUCCESS) return fail("descriptor set matvec", err);
-
-    double seconds = 0.0;
     uint32_t groups_vec = static_cast<uint32_t>((dim + 63) / 64);
-    err = run_dispatches(pipe_matvec, set_vec, groups_vec, 1, 3, seconds);
-    if (err != VK_SUCCESS) return fail("dispatch matvec Vulkan", err);
-    const int reps_vec = 50;
-    err = run_dispatches(pipe_matvec, set_vec, groups_vec, 1, reps_vec, seconds);
-    if (err != VK_SUCCESS) return fail("dispatch matvec Vulkan", err);
-    out += fmt("  GPU matvec kernel seul (%d dispatchs, 1 soumission) :"
-               " %6.2f ms/token, %6.2f Go/s, %6.2f GFLOPS\n",
-               reps_vec, seconds * 1e3 / reps_vec,
-               mat_bytes * reps_vec / seconds / 1e9,
-               2.0 * dim * dim * reps_vec / seconds / 1e9);
-
-    const int reps_submit = 20;
-    t0 = Clock::now();
-    for (int r = 0; r < reps_submit; ++r) {
-        err = run_dispatches(pipe_matvec, set_vec, groups_vec, 1, 1, seconds);
-        if (err != VK_SUCCESS) return fail("soumission matvec Vulkan", err);
-    }
-    double dt_submit = seconds_since(t0);
-    out += fmt("  GPU matvec soumission+attente par token : %6.2f ms/token\n",
-               dt_submit * 1e3 / reps_submit);
-
+    err = measure("GPU matvec naif", pipe_matvec, set_vec, groups_vec, 1,
+                  static_cast<double>(mat_bytes), mat_flops, 10);
+    if (err != VK_SUCCESS) return fail("mesure matvec naif Vulkan", err);
     invalidate(buf_y);
-    const float* y_gpu = static_cast<const float*>(buf_y.mapped);
-    double max_diff = 0.0;
-    for (int64_t i = 0; i < dim; ++i) {
-        max_diff = std::max(max_diff,
-                            std::fabs(static_cast<double>(y_gpu[i]) - y_cpu[i]));
+    {
+        const float* y_gpu = static_cast<const float*>(buf_y.mapped);
+        double max_diff = 0.0;
+        for (int64_t i = 0; i < dim; ++i) {
+            max_diff = std::max(max_diff, std::fabs(
+                static_cast<double>(y_gpu[i]) - y_cpu[i]));
+        }
+        out += fmt("  (controle naif : ecart max vs CPU %.5f)\n", max_diff);
     }
-    out += fmt("  (controle matvec : ecart max vs CPU %.5f)\n", max_diff);
 
-    // --- Matmul GPU 512^3 ---
+#ifdef IA_LOCAL_GENERATED_SPV
+    // --- Matvec GPU coalesce : poids transposes ---
+    {
+        VkBufferAlloc buf_mt;
+        err = make_buffer(mat_bytes, buf_mt);
+        if (err != VK_SUCCESS) return fail("buffer transpose Vulkan", err);
+        step("Vulkan transposition CPU + copie vers buffer mappe");
+        t0 = Clock::now();
+        float* mt = static_cast<float*>(buf_mt.mapped);
+        for (int64_t i = 0; i < dim; ++i) {
+            for (int64_t j = 0; j < dim; ++j) {
+                mt[j * dim + i] = m[i * dim + j];
+            }
+        }
+        flush(buf_mt);
+        out += fmt("  transposition+copie matrice : %.2f ms\n",
+                   seconds_since(t0) * 1e3);
+        VkDescriptorSet set_coal = 0;
+        err = make_descriptor_set(buf_mt, buf_x, buf_y, buf_y, set_coal);
+        if (err != VK_SUCCESS) return fail("descriptor set coal", err);
+        err = measure("GPU matvec coalesce", pipe_coal, set_coal,
+                      groups_vec, 1, static_cast<double>(mat_bytes),
+                      mat_flops, 50);
+        if (err != VK_SUCCESS) return fail("mesure matvec coalesce", err);
+        err = measure("GPU matvec coalesce vec4", pipe_coal4, set_coal,
+                      static_cast<uint32_t>(dim / 4 / 64), 1,
+                      static_cast<double>(mat_bytes), mat_flops, 50);
+        if (err != VK_SUCCESS) return fail("mesure matvec coalesce vec4", err);
+        invalidate(buf_y);
+        const float* y_gpu = static_cast<const float*>(buf_y.mapped);
+        double max_diff = 0.0;
+        for (int64_t i = 0; i < dim; ++i) {
+            max_diff = std::max(max_diff, std::fabs(
+                static_cast<double>(y_gpu[i]) - y_cpu[i]));
+        }
+        out += fmt("  (controle coalesce vec4 : ecart max vs CPU %.5f)\n",
+                   max_diff);
+    }
+
+    // --- Matvec Q4 GPU coalesce ---
+    {
+        Q4Matrix q;
+        step("Vulkan Q4 quantification CPU (layout GPU)");
+        if (!quantize_q4(m, dim, q)) {
+            out += "  Q4 GPU saute : quantification impossible\n";
+        } else {
+            const int64_t groups = dim / kQ4Group;  // 128
+            const VkDeviceSize q4_bytes =
+                static_cast<VkDeviceSize>(dim) * dim / 2;
+            const VkDeviceSize scale_bytes =
+                static_cast<VkDeviceSize>(groups) * dim * sizeof(float);
+            VkBufferAlloc buf_q4, buf_scales;
+            err = make_buffer(q4_bytes, buf_q4);
+            if (err == VK_SUCCESS) err = make_buffer(scale_bytes, buf_scales);
+            if (err != VK_SUCCESS) return fail("buffers Q4 Vulkan", err);
+            step("Vulkan copie Q4 entrelace vers buffers mappes");
+            uint32_t* q4dst = static_cast<uint32_t*>(buf_q4.mapped);
+            float* sdst = static_cast<float*>(buf_scales.mapped);
+            for (int64_t g = 0; g < groups; ++g) {
+                for (int64_t i = 0; i < dim; ++i) {
+                    sdst[g * dim + i] =
+                        q.scales[static_cast<size_t>(i * groups + g)];
+                    for (int w = 0; w < 4; ++w) {
+                        uint32_t packed = 0;
+                        for (int k = 0; k < 8; ++k) {
+                            int64_t col = g * kQ4Group + w * 8 + k;
+                            uint8_t byte = q.packed[static_cast<size_t>(
+                                (i * dim + col) / 2)];
+                            int t = (col % 2 == 0) ? (byte & 0x0F)
+                                                   : (byte >> 4);
+                            packed |= static_cast<uint32_t>(t) << (k * 4);
+                        }
+                        q4dst[(g * 4 + w) * dim + i] = packed;
+                    }
+                }
+            }
+            flush(buf_q4);
+            flush(buf_scales);
+            VkDescriptorSet set_q4 = 0;
+            err = make_descriptor_set(buf_q4, buf_scales, buf_x, buf_y, set_q4);
+            if (err != VK_SUCCESS) return fail("descriptor set Q4 GPU", err);
+            const double q4_weight_bytes =
+                static_cast<double>(q4_bytes) + scale_bytes;
+            err = measure("GPU matvec Q4 coalesce", pipe_q4, set_q4,
+                          groups_vec, 1, q4_weight_bytes, mat_flops, 100);
+            if (err != VK_SUCCESS) return fail("mesure matvec Q4 GPU", err);
+            // Controle contre le Q4 CPU (meme quantification).
+            std::vector<float> y_q4cpu(static_cast<size_t>(dim), 0.0f);
+            matvec_q4_cpu(q, x, y_q4cpu.data(), 2);
+            invalidate(buf_y);
+            const float* y_gpu = static_cast<const float*>(buf_y.mapped);
+            double max_diff = 0.0;
+            for (int64_t i = 0; i < dim; ++i) {
+                max_diff = std::max(max_diff, std::fabs(
+                    static_cast<double>(y_gpu[i]) - y_q4cpu[static_cast<size_t>(i)]));
+            }
+            out += fmt("  (controle Q4 GPU : ecart max vs Q4 CPU %.5f,"
+                       " poids %.2f Mo)\n",
+                       max_diff, q4_weight_bytes / 1e6);
+        }
+    }
+#else
+    out += "  matvec coalesce/Q4 GPU : SPIR-V genere par glslc requis"
+           " (fallback embarque limite naif/matmul)\n";
+#endif
+
+    // --- Matmul GPU 512^3 (enfin mesure : reps adaptees) ---
     const int64_t n = 512;
     const VkDeviceSize mm_bytes =
         static_cast<VkDeviceSize>(n) * n * sizeof(float);
@@ -1439,20 +2071,12 @@ std::string bench_vulkan(const float* m, const float* x, const float* y_cpu,
     flush(buf_a);
     flush(buf_b);
     VkDescriptorSet set_mm = 0;
-    err = make_descriptor_set(buf_a, buf_b, buf_c, set_mm);
+    err = make_descriptor_set(buf_a, buf_b, buf_c, buf_c, set_mm);
     if (err != VK_SUCCESS) return fail("descriptor set matmul", err);
-
     uint32_t groups_mm = static_cast<uint32_t>(n / 16);
-    err = run_dispatches(pipe_matmul, set_mm, groups_mm, groups_mm, 2, seconds);
-    if (err != VK_SUCCESS) return fail("dispatch matmul Vulkan", err);
-    const int reps_mm = 20;
-    err = run_dispatches(pipe_matmul, set_mm, groups_mm, groups_mm, reps_mm,
-                         seconds);
-    if (err != VK_SUCCESS) return fail("dispatch matmul Vulkan", err);
-    out += fmt("  GPU matmul %lld^3 kernel seul (%d dispatchs) :"
-               " %6.2f ms/iter, %6.2f GFLOPS\n",
-               static_cast<long long>(n), reps_mm, seconds * 1e3 / reps_mm,
-               2.0 * n * n * n * reps_mm / seconds / 1e9);
+    err = measure("GPU matmul 512^3", pipe_matmul, set_mm, groups_mm,
+                  groups_mm, 3.0 * mm_bytes, 2.0 * n * n * n, 20);
+    if (err != VK_SUCCESS) return fail("mesure matmul Vulkan", err);
     invalidate(buf_c);
     const float* c_gpu = static_cast<const float*>(buf_c.mapped);
     out += fmt("  (controle matmul : c[0]=%.2f, attendu 64.00)\n",

@@ -72,7 +72,7 @@ else()
 
     set(_spv_dir "${CMAKE_CURRENT_BINARY_DIR}/spv")
     set(_spv_outputs "")
-    foreach(_shader IN ITEMS matvec matmul trivial)
+    foreach(_shader IN ITEMS matvec matmul trivial matvec_coal matvec_coal4 matvec_q4)
         add_custom_command(
             OUTPUT "${_spv_dir}/${_shader}.spv"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${_spv_dir}"
@@ -94,6 +94,9 @@ else()
                 "-DMATVEC=${_spv_dir}/matvec.spv"
                 "-DMATMUL=${_spv_dir}/matmul.spv"
                 "-DTRIVIAL=${_spv_dir}/trivial.spv"
+                "-DMATVEC_COAL=${_spv_dir}/matvec_coal.spv"
+                "-DMATVEC_COAL4=${_spv_dir}/matvec_coal4.spv"
+                "-DMATVEC_Q4=${_spv_dir}/matvec_q4.spv"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/spv_to_header.cmake"
         DEPENDS ${_spv_outputs}
                 "${CMAKE_CURRENT_SOURCE_DIR}/spv_to_header.cmake"

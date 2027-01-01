@@ -1,0 +1,32 @@
+#version 450
+// Matvec Q4 GPU coalesce (v0.3) : poids 4 bits groupes de 32,
+// layout entrelace pour la coalescence :
+//   q4[(g * 4 + w) * 4096 + row] : uint32 = 8 nibbles, colonnes
+//     g*32 + w*8 .. g*32 + w*8 + 7 de la ligne row (nibble bas = 1re)
+//   scales[g * 4096 + row] : scale float du groupe
+// Les lanes consecutives lisent des uint32 consecutifs (coalesce).
+// Valeur = (q - 8) * scale, comme le kernel CPU.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Q4 { uint q4[]; };
+layout(std430, binding = 1) readonly buffer S { float scales[]; };
+layout(std430, binding = 2) readonly buffer X { float x[]; };
+layout(std430, binding = 3) writeonly buffer Y { float y[]; };
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= 4096u) return;
+    float sum = 0.0;
+    for (uint g = 0u; g < 128u; ++g) {
+        float acc = 0.0;
+        for (uint w = 0u; w < 4u; ++w) {
+            uint packed = q4[(g * 4u + w) * 4096u + row];
+            uint base = g * 32u + w * 8u;
+            for (uint k = 0u; k < 8u; ++k) {
+                float q = float((packed >> (k * 4u)) & 0xFu) - 8.0;
+                acc += q * x[base + k];
+            }
+        }
+        sum += acc * scales[g * 4096u + row];
+    }
+    y[row] = sum;
+}
