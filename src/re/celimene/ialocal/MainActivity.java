@@ -16,7 +16,7 @@ import android.widget.TextView;
 import java.util.Locale;
 
 /**
- * ia-local, prototype benchmark v0.3.
+ * ia-local, prototype benchmark v0.4.
  *
  * Java pur, aucune dependance : UI programmatique, mesures en natif
  * (voir cpp/bench.cpp). Aucune permission reseau.
@@ -74,7 +74,7 @@ public class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("ia-local — benchmark v0.3");
+        title.setText("ia-local — benchmark v0.4");
         title.setTextSize(20);
         root.addView(title);
 
