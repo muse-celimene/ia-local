@@ -1,0 +1,36 @@
+#version 450
+// Matvec Q4 GPU coalesce split-K (v0.4) : meme layout entrelace
+// que matvec_q4 (q4[(g*4+w)*4096+row], scales[g*4096+row]), mais
+// chaque ligne est decoupee en S partiels (S = gl_NumWorkGroups.x
+// / 64, pilote par le dispatch : 8 ou 16), soit 4096*S invocations
+// (32-64k) au lieu de 4096. Chaque partiel couvre 128/S groupes et
+// est ecrit dans partials[split * 4096 + row] ; la reduction
+// finale (matvec_reduce, lecture vec4) somme les S partiels.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Q4 { uint q4[]; };
+layout(std430, binding = 1) readonly buffer S { float scales[]; };
+layout(std430, binding = 2) readonly buffer X { float x[]; };
+layout(std430, binding = 3) writeonly buffer P { float partials[]; };
+
+void main() {
+    uint split_count = gl_NumWorkGroups.x / 64u;
+    uint split = gl_WorkGroupID.x / 64u;
+    uint row = (gl_WorkGroupID.x % 64u) * 64u + gl_LocalInvocationID.x;
+    if (row >= 4096u || split >= split_count) return;
+    uint groups = 128u / split_count;
+    uint g_begin = split * groups;
+    float sum = 0.0;
+    for (uint g = g_begin; g < g_begin + groups; ++g) {
+        float acc = 0.0;
+        for (uint w = 0u; w < 4u; ++w) {
+            uint packed = q4[(g * 4u + w) * 4096u + row];
+            uint base = g * 32u + w * 8u;
+            for (uint k = 0u; k < 8u; ++k) {
+                float q = float((packed >> (k * 4u)) & 0xFu) - 8.0;
+                acc += q * x[base + k];
+            }
+        }
+        sum += acc * scales[g * 4096u + row];
+    }
+    partials[split * 4096u + row] = sum;
+}

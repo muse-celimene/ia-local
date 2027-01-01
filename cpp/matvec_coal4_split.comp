@@ -1,0 +1,27 @@
+#version 450
+// Matvec coalesce vec4 split-K (v0.4) : meme layout transpose vec4
+// que matvec_coal4, mais chaque ligne est decoupee en S partiels
+// (S = gl_NumWorkGroups.x / 16, pilote par le dispatch : 8 ou 16).
+// v0.3 n'avait que 1024 invocations vec4 (4096 lignes) : Adreno
+// sous-occupe. Ici 1024*S invocations (8-16k), chacune somme
+// 4096/S colonnes, ecrit un partiel vec4 dans
+// partials[split * 1024 + row4]. Reduction finale : matvec_reduce.
+// Les lanes consecutives lisent toujours des vec4 consecutifs.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer MT { vec4 mt[]; };
+layout(std430, binding = 1) readonly buffer X { float x[]; };
+layout(std430, binding = 2) writeonly buffer P { vec4 partials[]; };
+
+void main() {
+    uint split_count = gl_NumWorkGroups.x / 16u;
+    uint split = gl_WorkGroupID.x / 16u;
+    uint row4 = (gl_WorkGroupID.x % 16u) * 64u + gl_LocalInvocationID.x;
+    if (row4 >= 1024u || split >= split_count) return;
+    uint cols = 4096u / split_count;
+    uint begin = split * cols;
+    vec4 sum = vec4(0.0);
+    for (uint j = begin; j < begin + cols; ++j) {
+        sum += mt[j * 1024u + row4] * x[j];
+    }
+    partials[split * 1024u + row4] = sum;
+}
