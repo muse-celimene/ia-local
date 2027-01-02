@@ -1,4 +1,4 @@
-# ia-local v1.1 — app Android
+# ia-local v1.2 — app Android
 
 Chat 100 % local avec Luth-1.7B-Instruct quantifié Q4 g32, moteur
 maison C++ (kernel SDOT NEON x4 lignes, 2 threads gros cœurs,
@@ -17,11 +17,15 @@ chacune) et `part04` (2 054 528 octets). Dans l'app,
 fichiers Android (Storage Access Framework, sélection multiple,
 aucune permission stockage) : sélectionnez les 5 parties
 ensemble (appui long puis cocher les 5). L'app les trie par nom
-affiché, exige exactement part00..part04, vérifie la taille
-exacte de chaque partie (déclarée puis pendant la copie,
-plafonnée par partie et au total), les concatène en flux vers
-un temporaire avec progression, puis vérifie le SHA-256 final
-avant renommage et chargement. Partie manquante, en trop,
+affiché, exige exactement part00..part04, puis les concatène
+en flux vers un temporaire : statut immédiat dès la sélection,
+progression tous les 8 Mo, copie plafonnée par partie et au
+total, taille exacte réelle de chaque partie vérifiée pendant
+la copie, puis SHA-256 final
+avant renommage et chargement. Aucun rejet sur la taille
+déclarée par le fournisseur SAF : sur le Galaxy, il déclarait
+0 octet pour des parties locales réelles (rejet v1.1) ; seule
+la taille réellement lue compte. Partie manquante, en trop,
 mauvais nom ou mauvaise taille : rejet propre, temporaire
 supprimé. Le pack entier en un seul fichier reste accepté
 (même vérification). Le tokenizer (3,4 Mo) est un asset de
@@ -39,12 +43,12 @@ elle-même.
 - `assets/tokenizer.bin` : tables BPE Qwen.
 - `.github/workflows/build-v1.yml` : à placer à la racine du dépôt
   (`.github/workflows/`), le projet vivant dans `android/`.
-  Concurrency cancel-in-progress, caches NDK/Gradle, release `v1.1`
+  Concurrency cancel-in-progress, caches NDK/Gradle, release `v1.2`
   avec l'APK uniquement.
 
 `applicationId` : `re.celimene.ialocal.app`, distinct du benchmark
 (`re.celimene.ialocal`) pour éviter tout conflit de signature.
-versionCode 2, versionName 1.1, compile/target 34, min 26,
+versionCode 3, versionName 1.2, compile/target 34, min 26,
 arm64-v8a uniquement, AGP 8.5.2, NDK 26.1.10909125, CMake 3.22.1.
 
 ## Durcissement moteur (remarques vérificateur)
