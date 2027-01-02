@@ -28,6 +28,10 @@ struct Session {
     Model model;
     Tokenizer tok;
     Sampler sampler;
+    // Reglages labo v2.3 : prompt systeme editable. Valeur par
+    // defaut = celle des versions precedentes.
+    std::string system_prompt =
+        "Tu es un assistant utile, concis et en français.";
     bool loaded = false;
     bool started = false;         // un tour deja dans le KV cache
 };
@@ -124,6 +128,31 @@ jstring make_jstr(JNIEnv* env, const std::string& s) {
 void reset_session() {
     g.model.reset();
     g.started = false;
+    // Historique anti-repetition vide aussi (v2.3 : le bouton
+    // nouvelle conversation doit tout remettre a zero).
+    g.sampler.history.clear();
+}
+
+// Applique les reglages labo au sampler. Intensite anti-
+// repetition : 0 = penalites et no-repeat-ngram off (filet
+// anti-boucle toujours actif), 1 = reglages v2.1 valides,
+// 2 = double. Bornes re-verifiees cote natif.
+void apply_params(float temperature, float top_p, int top_k,
+                  float rep) {
+    auto clampf = [](float v, float lo, float hi, float def) {
+        if (!(v == v) || v < lo) return v == v ? lo : def;
+        return v > hi ? hi : v;
+    };
+    g.sampler.temperature = clampf(temperature, 0.0f, 1.5f, 0.7f);
+    g.sampler.top_p = clampf(top_p, 0.0f, 1.0f, 0.8f);
+    g.sampler.top_k = top_k < 0 ? 0 : (top_k > 100 ? 100 : top_k);
+    float i = clampf(rep, 0.0f, 2.0f, 1.0f);
+    g.sampler.repetition_penalty = 1.0f + 0.08f * i;
+    g.sampler.presence_penalty = 0.10f * i;
+    g.sampler.frequency_penalty = 0.05f * i;
+    g.sampler.penalty_cap = 0.60f * i;
+    g.sampler.penalty_window = 128;
+    g.sampler.no_repeat_ngram = i > 0.0f ? 4 : 0;
 }
 
 }  // namespace
@@ -148,18 +177,10 @@ Java_re_celimene_ialocal_app_MainActivity_nativeLoad(
         // Contexte 2048 : KV fp16 = 2048 x 112 Kio = 224 Mio.
         g.model.load(pack, 2, 2048);
         g.model.reset();
-        g.sampler.temperature = 0.7f;
-        g.sampler.top_p = 0.8f;
-        g.sampler.top_k = 20;
-        // Anti-repetition v2.1 (boucle Galaxy du 2027-01-02) :
-        // reglages prudents documentes dans model.h, valides sur
-        // hote avec le pack reel avant publication.
-        g.sampler.repetition_penalty = 1.08f;
-        g.sampler.presence_penalty = 0.10f;
-        g.sampler.frequency_penalty = 0.05f;
-        g.sampler.penalty_cap = 0.60f;
-        g.sampler.penalty_window = 128;
-        g.sampler.no_repeat_ngram = 4;
+        g.sampler.history.clear();
+        // Defauts labo (= v2.1/v2.2) ; MainActivity reapplique
+        // ensuite les reglages persistants via nativeSetParams.
+        apply_params(0.7f, 0.8f, 20, 1.0f);
         g.loaded = true;
         return nullptr;
     } catch (const std::exception& e) {
@@ -184,6 +205,31 @@ Java_re_celimene_ialocal_app_MainActivity_nativeReset(
     std::unique_lock<std::mutex> lk(g.m, std::try_to_lock);
     if (!lk.owns_lock()) return make_jstr(env, "session occupee");
     reset_session();
+    return nullptr;
+}
+
+// Reglages labo v2.3. Retourne null si OK. Un changement de
+// prompt systeme apres le premier tour reinitialise la session
+// (l'ancien systeme est deja dans le KV) ; les parametres de
+// sampling s'appliquent au tour suivant sans reset.
+JNIEXPORT jstring JNICALL
+Java_re_celimene_ialocal_app_MainActivity_nativeSetParams(
+        JNIEnv* env, jobject, jstring system_prompt,
+        jfloat temperature, jfloat top_p, jint top_k,
+        jfloat repetition_intensity) {
+    clear_pending(env);
+    std::unique_lock<std::mutex> lk(g.m, std::try_to_lock);
+    if (!lk.owns_lock()) return make_jstr(env, "session occupee");
+    std::string sys;
+    if (!jstr(env, system_prompt, sys) || sys.empty())
+        return make_jstr(env, "prompt systeme invalide");
+    if (sys.size() > 8000)
+        return make_jstr(env, "prompt systeme trop long");
+    if (sys != g.system_prompt) {
+        g.system_prompt = sys;
+        if (g.started) reset_session();
+    }
+    apply_params(temperature, top_p, top_k, repetition_intensity);
     return nullptr;
 }
 
@@ -223,8 +269,8 @@ Java_re_celimene_ialocal_app_MainActivity_nativeGenerate(
             return make_jstr(env, "ERREUR: prompt invalide");
         std::string text;
         if (!g.started)
-            text += "<|im_start|>system\nTu es un assistant utile, "
-                    "concis et en français.<|im_end|>\n";
+            text += "<|im_start|>system\n" + g.system_prompt
+                    + "<|im_end|>\n";
         text += "<|im_start|>user\n" + user_prompt + "<|im_end|>\n";
         text += "<|im_start|>assistant\n<think>\n\n</think>\n\n";
 
