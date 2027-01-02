@@ -1,11 +1,14 @@
 package re.celimene.ialocal.app;
 
 import android.app.Activity;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import android.view.View;
 import android.widget.Button;
 import android.widget.EditText;
@@ -17,15 +20,23 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Locale;
 
 /**
- * ia-local v1 : chat 100 % local avec Luth-1.7B Q4.
+ * ia-local v1.1 : chat 100 % local avec Luth-1.7B Q4.
  *
  * Aucune permission : le pack modele (1,08 Go) est choisi par
  * l'utilisateur via le Storage Access Framework
- * (ACTION_OPEN_DOCUMENT), copie en stockage interne, puis verifie
- * par taille et SHA-256 avant tout chargement. Le tokenizer est un
+ * (ACTION_OPEN_DOCUMENT, selection multiple), soit en un seul
+ * fichier, soit en 5 parties de 256 Mio max
+ * (luth-1.7b-q4.ialocal.part00 a part04) reassemblees en flux.
+ * Dans les deux cas : copie en stockage interne, verification
+ * des tailles exactes puis du SHA-256 final avant tout
+ * chargement. Le tokenizer est un
  * asset extrait au premier lancement. Generation native sur thread
  * d'arriere-plan, streaming token par token, annulable.
  */
@@ -40,6 +51,11 @@ public class MainActivity extends Activity {
     private static final String PACK_SHA256 =
             "6e11065e0ab07bf595d65decf996fd47dcd810967769b392da405f61fa328f40";
     private static final String PACK_NAME = "luth-1.7b-q4.ialocal";
+    // Decoupage livraison : 4 parties de 256 Mio + une derniere.
+    // 4 * 268435456 + 2054528 = 1075796352 = PACK_SIZE.
+    private static final int PART_COUNT = 5;
+    private static final long PART_SIZE = 268435456L;
+    private static final long LAST_PART_SIZE = 2054528L;
     private static final int MAX_TOKENS = 512;
     // Tokenizer versionne par empreinte : un asset mis a jour dans
     // un nouvel APK ne reutilise jamais l'ancien fichier extrait,
@@ -93,7 +109,7 @@ public class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("ia-local v1 — Luth-1.7B local");
+        title.setText("ia-local v1.1 — Luth-1.7B local");
         title.setTextSize(20);
         root.addView(title);
 
@@ -102,11 +118,22 @@ public class MainActivity extends Activity {
         root.addView(statusView);
 
         chooseButton = new Button(this);
-        chooseButton.setText("Choisir le pack modele (1,08 Go)");
+        chooseButton.setText("Choisir le pack ou ses 5 parties");
         chooseButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { choosePack(); }
         });
         root.addView(chooseButton);
+
+        TextView help = new TextView(this);
+        help.setText("Pack livre en 5 parties "
+                + "luth-1.7b-q4.ialocal.part00 a part04 : "
+                + "telechargez les 5, puis ici appui long sur la "
+                + "premiere et selectionnez les 5 fichiers. "
+                + "L'app les trie, verifie chaque taille, les "
+                + "reassemble et controle le SHA-256 final. "
+                + "Le pack entier en un seul fichier est aussi "
+                + "accepte.");
+        root.addView(help);
 
         chatView = new TextView(this);
         chatView.setTextSize(16);
@@ -269,8 +296,10 @@ public class MainActivity extends Activity {
                     File pack = packFile();
                     if (!pack.exists() || pack.length() != PACK_SIZE) {
                         setStatus("Pack absent ou incomplet. "
-                                + "Choisissez le fichier " + PACK_NAME
-                                + " (1 075 796 352 octets). " + battery());
+                                + "Choisissez les 5 parties "
+                                + PACK_NAME + ".part00 a part04 "
+                                + "(ou le pack entier, "
+                                + "1 075 796 352 octets). " + battery());
                         return;
                     }
                     setStatus("Verification SHA-256 du pack...");
@@ -321,7 +350,95 @@ public class MainActivity extends Activity {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
+        // Pack entier (1 fichier) ou 5 parties selectionnees ensemble.
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
         startActivityForResult(intent, REQ_PACK);
+    }
+
+    /** Nom affiche SAF (DISPLAY_NAME), repli sur le dernier segment. */
+    private String displayName(Uri uri) {
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(uri,
+                    new String[] { OpenableColumns.DISPLAY_NAME },
+                    null, null, null);
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                if (i >= 0 && !c.isNull(i)) return c.getString(i);
+            }
+        } catch (Exception ignored) {
+            // repli ci-dessous
+        } finally {
+            if (c != null) c.close();
+        }
+        String seg = uri.getLastPathSegment();
+        return seg == null ? "" : seg;
+    }
+
+    /** Taille declaree SAF (SIZE), -1 si inconnue. */
+    private long declaredSize(Uri uri) {
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(uri,
+                    new String[] { OpenableColumns.SIZE },
+                    null, null, null);
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(OpenableColumns.SIZE);
+                if (i >= 0 && !c.isNull(i)) return c.getLong(i);
+            }
+        } catch (Exception ignored) {
+            // taille verifiee de toute facon pendant la copie
+        } finally {
+            if (c != null) c.close();
+        }
+        return -1;
+    }
+
+    private static long expectedPartSize(int i) {
+        return i < PART_COUNT - 1 ? PART_SIZE : LAST_PART_SIZE;
+    }
+
+    /**
+     * Trie les parties par nom affiche et valide : exactement
+     * part00..part04 dans l'ordre (suffixe .part0i, suffixe de
+     * doublon " (n)" tolere), taille declaree exacte quand elle
+     * est connue. Retourne null + statut si rejet.
+     */
+    private List<Uri> sortAndValidateParts(List<Uri> uris) {
+        final List<String> names = new ArrayList<String>();
+        for (Uri u : uris) names.add(displayName(u));
+        List<Integer> order = new ArrayList<Integer>();
+        for (int i = 0; i < uris.size(); i++) order.add(i);
+        Collections.sort(order, new Comparator<Integer>() {
+            @Override public int compare(Integer a, Integer b) {
+                return names.get(a).compareTo(names.get(b));
+            }
+        });
+        List<Uri> sorted = new ArrayList<Uri>();
+        for (int i = 0; i < PART_COUNT; i++) {
+            int idx = order.get(i);
+            String name = names.get(idx);
+            String suffix = ".part0" + i;
+            boolean okName = name.endsWith(suffix)
+                    || name.matches(".*" + "\\.part0" + i
+                            + " \\([0-9]+\\)");
+            if (!okName) {
+                setStatus("Partie " + i + " attendue (" + suffix
+                        + "), recu : " + name
+                        + ". Selectionnez les 5 parties "
+                        + "part00 a part04. Fichier rejete.");
+                return null;
+            }
+            long declared = declaredSize(uris.get(idx));
+            if (declared >= 0 && declared != expectedPartSize(i)) {
+                setStatus("Taille declaree de " + name + " : "
+                        + declared + " octets, attendu "
+                        + expectedPartSize(i) + ". Fichier rejete.");
+                return null;
+            }
+            sorted.add(uris.get(idx));
+        }
+        return sorted;
     }
 
     @Override
@@ -329,8 +446,18 @@ public class MainActivity extends Activity {
                                     Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != REQ_PACK || resultCode != RESULT_OK
-                || data == null || data.getData() == null) return;
-        final Uri uri = data.getData();
+                || data == null) return;
+        final List<Uri> uris = new ArrayList<Uri>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        }
+        if (uris.isEmpty() && data.getData() != null)
+            uris.add(data.getData());
+        if (uris.isEmpty()) return;
         synchronized (stateLock) {
             if (busy || loading) return;
             busy = true;  // envoi/reset/choix bloques pendant la copie
@@ -341,58 +468,114 @@ public class MainActivity extends Activity {
                 File tmp = new File(getFilesDir(), PACK_NAME + ".tmp");
                 boolean copied = false;
                 try {
-                    InputStream in = getContentResolver()
-                            .openInputStream(uri);
-                    if (in == null) throw new Exception("lecture refusee");
+                    final List<Uri> ordered;
+                    final long[] expected;
+                    if (uris.size() == 1) {
+                        ordered = uris;
+                        expected = new long[] { PACK_SIZE };
+                    } else if (uris.size() == PART_COUNT) {
+                        ordered = sortAndValidateParts(uris);
+                        if (ordered == null) return;
+                        expected = new long[PART_COUNT];
+                        for (int i = 0; i < PART_COUNT; i++)
+                            expected[i] = expectedPartSize(i);
+                    } else {
+                        setStatus(uris.size() + " fichiers choisis : "
+                                + "il faut soit le pack entier "
+                                + "(1 fichier), soit les 5 parties "
+                                + "part00 a part04. Fichier rejete.");
+                        return;
+                    }
+                    FileOutputStream out = new FileOutputStream(tmp);
                     try {
-                        FileOutputStream out = new FileOutputStream(tmp);
-                        try {
-                            MessageDigest md =
-                                    MessageDigest.getInstance("SHA-256");
-                            byte[] buf = new byte[1 << 20];
-                            long done = 0;
-                            int n;
-                            long lastReport = 0;
-                            // Plafond PACK_SIZE+1 : un fichier trop
-                            // gros est rejete sans remplir le stockage.
-                            while (done <= PACK_SIZE
-                                    && (n = in.read(buf, 0,
-                                            (int) Math.min(buf.length,
-                                                    PACK_SIZE + 1 - done))) > 0) {
-                                out.write(buf, 0, n);
-                                md.update(buf, 0, n);
-                                done += n;
-                                if (done - lastReport > 32L << 20) {
-                                    lastReport = done;
-                                    setStatus(String.format(Locale.FRANCE,
-                                            "Copie du pack : %.0f / 1 076 Mo...",
-                                            done / 1e6));
+                        MessageDigest md =
+                                MessageDigest.getInstance("SHA-256");
+                        byte[] buf = new byte[1 << 20];
+                        long doneTotal = 0;
+                        long lastReport = 0;
+                        for (int p = 0; p < ordered.size(); p++) {
+                            InputStream in = getContentResolver()
+                                    .openInputStream(ordered.get(p));
+                            if (in == null)
+                                throw new Exception("lecture refusee"
+                                        + (ordered.size() > 1
+                                                ? " partie " + p : ""));
+                            try {
+                                long donePart = 0;
+                                int n;
+                                // Plafond par partie (attendue + 1)
+                                // et plafond total PACK_SIZE + 1 :
+                                // un mauvais fichier est rejete sans
+                                // remplir le stockage.
+                                while (donePart <= expected[p]
+                                        && doneTotal <= PACK_SIZE
+                                        && (n = in.read(buf, 0,
+                                                (int) Math.min(buf.length,
+                                                        Math.min(
+                                                            expected[p] + 1
+                                                                - donePart,
+                                                            PACK_SIZE + 1
+                                                                - doneTotal))))
+                                                > 0) {
+                                    out.write(buf, 0, n);
+                                    md.update(buf, 0, n);
+                                    donePart += n;
+                                    doneTotal += n;
+                                    if (doneTotal - lastReport
+                                            > 32L << 20) {
+                                        lastReport = doneTotal;
+                                        setStatus(String.format(
+                                                Locale.FRANCE,
+                                                ordered.size() > 1
+                                                    ? "Assemblage partie "
+                                                      + (p + 1) + "/5 : "
+                                                      + "%.0f / 1 076 Mo..."
+                                                    : "Copie du pack : "
+                                                      + "%.0f / 1 076 Mo...",
+                                                doneTotal / 1e6));
+                                    }
                                 }
+                                if (donePart != expected[p]) {
+                                    tmp.delete();
+                                    setStatus("Taille incorrecte"
+                                            + (ordered.size() > 1
+                                                    ? " partie " + p
+                                                            + " (part0" + p
+                                                            + ")"
+                                                    : "")
+                                            + " : "
+                                            + (donePart > expected[p]
+                                                    ? "plus de "
+                                                            + expected[p]
+                                                    : String.valueOf(
+                                                            donePart))
+                                            + " octets, attendu "
+                                            + expected[p]
+                                            + ". Fichier rejete.");
+                                    return;
+                                }
+                            } finally {
+                                in.close();
                             }
-                            if (done != PACK_SIZE) {
-                                tmp.delete();
-                                setStatus("Taille incorrecte : "
-                                        + (done > PACK_SIZE
-                                                ? "plus de " + PACK_SIZE
-                                                : String.valueOf(done))
-                                        + " octets, attendu " + PACK_SIZE
-                                        + ". Fichier rejete.");
-                                return;
-                            }
-                            StringBuilder sb = new StringBuilder();
-                            for (byte b : md.digest())
-                                sb.append(String.format("%02x", b));
-                            if (!PACK_SHA256.equals(sb.toString())) {
-                                tmp.delete();
-                                setStatus("SHA-256 incorrect : " + sb
-                                        + ". Fichier rejete.");
-                                return;
-                            }
-                        } finally {
-                            out.close();
+                        }
+                        if (doneTotal != PACK_SIZE) {
+                            tmp.delete();
+                            setStatus("Taille totale incorrecte : "
+                                    + doneTotal + " octets, attendu "
+                                    + PACK_SIZE + ". Fichier rejete.");
+                            return;
+                        }
+                        StringBuilder sb = new StringBuilder();
+                        for (byte b : md.digest())
+                            sb.append(String.format("%02x", b));
+                        if (!PACK_SHA256.equals(sb.toString())) {
+                            tmp.delete();
+                            setStatus("SHA-256 incorrect : " + sb
+                                    + ". Fichier rejete.");
+                            return;
                         }
                     } finally {
-                        in.close();
+                        out.close();
                     }
                     File dest = packFile();
                     if (dest.exists()) dest.delete();
