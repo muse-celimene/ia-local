@@ -11,6 +11,7 @@ import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.view.View;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -27,7 +28,9 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * ia-local v1.2 : chat 100 % local avec Luth-1.7B Q4.
+ * ia-local v2.0 : chat 100 % local avec Luth-1.7B Q4,
+ * memoire locale (bibliotheque SAF, RAG BM25, skills Markdown,
+ * creation de skill validee par l'utilisateur).
  *
  * Aucune permission : le pack modele (1,08 Go) est choisi par
  * l'utilisateur via le Storage Access Framework
@@ -47,6 +50,14 @@ public class MainActivity extends Activity {
     }
 
     private static final int REQ_PACK = 1;
+    private static final int REQ_DOCS = 2;
+    private static final int REQ_SKILLS = 3;
+    // Budgets prompt : contexte 2048 tokens, prefill cher a
+    // ~2,8 tok/s. Extraits et skill bornes en caracteres.
+    private static final int RAG_TOP = 3;
+    private static final int RAG_BUDGET_CHARS = 2400;
+    private static final int SKILL_BUDGET_CHARS = 3000;
+    private static final double SKILL_AUTO_THRESHOLD = 0.25;
     private static final long PACK_SIZE = 1075796352L;
     private static final String PACK_SHA256 =
             "6e11065e0ab07bf595d65decf996fd47dcd810967769b392da405f61fa328f40";
@@ -79,6 +90,22 @@ public class MainActivity extends Activity {
     private Button sendButton;
     private Button stopButton;
     private Button resetButton;
+    private Button docsButton;
+    private Button skillsButton;
+    private Button skillModeButton;
+    private Button deleteButton;
+    private Button createSkillButton;
+    private Button saveSkillButton;
+    private CheckBox ragCheck;
+    private TextView libraryView;
+    private EditText draftView;
+    private Library library;
+    private final Bm25 bm25 = new Bm25();
+    // -2 = auto, -1 = aucun, >=0 = index skill manuel.
+    private volatile int skillMode = -2;
+    private volatile String activeSkillName = "";
+    private final StringBuilder capture = new StringBuilder();
+    private volatile boolean capturing = false;
 
     // Etat partage UI / threads d'arriere-plan : volatile pour la
     // visibilite, stateLock pour les transitions check-then-set
@@ -91,6 +118,9 @@ public class MainActivity extends Activity {
 
     /** Appele par le natif (thread d'arriere-plan) a chaque morceau. */
     public void onToken(final String piece) {
+        if (capturing) {
+            synchronized (capture) { capture.append(piece); }
+        }
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 chatView.append(piece);
@@ -109,7 +139,7 @@ public class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("ia-local v1.2 — Luth-1.7B local");
+        title.setText("ia-local v2.0 — Luth-1.7B, memoire locale");
         title.setTextSize(20);
         root.addView(title);
 
@@ -134,6 +164,47 @@ public class MainActivity extends Activity {
                 + "Le pack entier en un seul fichier est aussi "
                 + "accepte.");
         root.addView(help);
+
+        library = new Library(getFilesDir());
+        LinearLayout libRow = new LinearLayout(this);
+        libRow.setOrientation(LinearLayout.HORIZONTAL);
+        docsButton = new Button(this);
+        docsButton.setText("Importer docs");
+        docsButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { chooseTexts(REQ_DOCS); }
+        });
+        libRow.addView(docsButton);
+        skillsButton = new Button(this);
+        skillsButton.setText("Importer skills");
+        skillsButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { chooseTexts(REQ_SKILLS); }
+        });
+        libRow.addView(skillsButton);
+        deleteButton = new Button(this);
+        deleteButton.setText("Supprimer dernier");
+        deleteButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { deleteLast(); }
+        });
+        libRow.addView(deleteButton);
+        root.addView(libRow);
+
+        LinearLayout ragRow = new LinearLayout(this);
+        ragRow.setOrientation(LinearLayout.HORIZONTAL);
+        ragCheck = new CheckBox(this);
+        ragCheck.setText("RAG bibliotheque");
+        ragCheck.setChecked(true);
+        ragRow.addView(ragCheck);
+        skillModeButton = new Button(this);
+        skillModeButton.setText("Skill : auto");
+        skillModeButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { cycleSkillMode(); }
+        });
+        ragRow.addView(skillModeButton);
+        root.addView(ragRow);
+
+        libraryView = new TextView(this);
+        libraryView.setTextSize(13);
+        root.addView(libraryView);
 
         chatView = new TextView(this);
         chatView.setTextSize(16);
@@ -183,7 +254,32 @@ public class MainActivity extends Activity {
         row.addView(resetButton);
         root.addView(row);
 
+        LinearLayout skillRow = new LinearLayout(this);
+        skillRow.setOrientation(LinearLayout.HORIZONTAL);
+        createSkillButton = new Button(this);
+        createSkillButton.setText("Creer un skill (sujet ci-dessus)");
+        createSkillButton.setEnabled(false);
+        createSkillButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { createSkill(); }
+        });
+        skillRow.addView(createSkillButton);
+        saveSkillButton = new Button(this);
+        saveSkillButton.setText("Enregistrer le skill");
+        saveSkillButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { saveSkillDraft(); }
+        });
+        skillRow.addView(saveSkillButton);
+        root.addView(skillRow);
+
+        draftView = new EditText(this);
+        draftView.setHint("Brouillon de skill editable, enregistre "
+                + "seulement apres votre validation...");
+        draftView.setMinLines(3);
+        draftView.setMaxLines(6);
+        root.addView(draftView);
+
         setContentView(root);
+        refreshLibrary();
         prepareModel();
     }
 
@@ -229,6 +325,12 @@ public class MainActivity extends Activity {
                 stopButton.setEnabled(generating);
                 resetButton.setEnabled(idle && modelReady);
                 chooseButton.setEnabled(idle);
+                docsButton.setEnabled(idle);
+                skillsButton.setEnabled(idle);
+                deleteButton.setEnabled(idle);
+                skillModeButton.setEnabled(idle);
+                createSkillButton.setEnabled(idle && modelReady);
+                saveSkillButton.setEnabled(idle);
             }
         });
     }
@@ -422,8 +524,12 @@ public class MainActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode,
                                     Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_PACK || resultCode != RESULT_OK
-                || data == null) return;
+        if (resultCode != RESULT_OK || data == null) return;
+        if (requestCode == REQ_DOCS || requestCode == REQ_SKILLS) {
+            importTexts(requestCode == REQ_SKILLS, data);
+            return;
+        }
+        if (requestCode != REQ_PACK) return;
         final List<Uri> uris = new ArrayList<Uri>();
         ClipData clip = data.getClipData();
         if (clip != null) {
@@ -580,31 +686,381 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+
+    // ---- Bibliotheque locale / RAG / skills (v2.0) ----
+
+    private void chooseTexts(int request) {
+        synchronized (stateLock) {
+            if (busy || loading) return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("text/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(intent, request);
+    }
+
+    private List<Uri> urisFrom(Intent data) {
+        List<Uri> uris = new ArrayList<Uri>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri u = clip.getItemAt(i).getUri();
+                if (u != null) uris.add(u);
+            }
+        }
+        if (uris.isEmpty() && data.getData() != null)
+            uris.add(data.getData());
+        return uris;
+    }
+
+    private void importTexts(final boolean skill, Intent data) {
+        final List<Uri> uris = urisFrom(data);
+        if (uris.isEmpty()) return;
+        if (uris.size() > 50) {
+            setStatus("Trop de fichiers d'un coup (50 max).");
+            return;
+        }
+        synchronized (stateLock) {
+            if (busy || loading) return;
+            busy = true;
+        }
+        setBusyUi(true);
+        setStatus("Import " + (skill ? "skills" : "documents") + "...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                int ok = 0;
+                StringBuilder errors = new StringBuilder();
+                for (Uri u : uris) {
+                    String name = displayName(u);
+                    InputStream in = null;
+                    try {
+                        in = getContentResolver().openInputStream(u);
+                        if (in == null) throw new Exception(name
+                                + " : lecture refusee");
+                        library.importStream(skill, name, in);
+                        ok++;
+                    } catch (Exception e) {
+                        if (errors.length() < 300)
+                            errors.append(e.getMessage()).append(" ");
+                    } finally {
+                        if (in != null) try { in.close(); }
+                            catch (Exception ignored) { }
+                    }
+                }
+                rebuildIndex();
+                synchronized (stateLock) { busy = false; }
+                setBusyUi(false);
+                refreshLibrary();
+                setStatus("Import termine : " + ok + "/" + uris.size()
+                        + (skill ? " skills. " : " documents. ")
+                        + errors + battery());
+            }
+        }).start();
+    }
+
+    /** Index BM25 reconstruit depuis le stockage interne. */
+    private void rebuildIndex() {
+        synchronized (bm25) {
+            bm25.clear();
+            for (String name : library.list(false)) {
+                try {
+                    bm25.addDocument(name, library.read(false, name));
+                } catch (Exception ignored) { }
+            }
+        }
+    }
+
+    private void refreshLibrary() {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                rebuildIndex();
+                final List<String> docs = library.list(false);
+                final List<String> skills = library.list(true);
+                final int chunks;
+                synchronized (bm25) { chunks = bm25.chunkCount(); }
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        libraryView.setText("Bibliotheque : "
+                                + docs.size() + " docs (" + chunks
+                                + " extraits), " + skills.size()
+                                + " skills"
+                                + (docs.isEmpty() ? "" : " | docs: "
+                                    + joinNames(docs))
+                                + (skills.isEmpty() ? "" : " | skills: "
+                                    + joinNames(skills)));
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private static String joinNames(List<String> names) {
+        StringBuilder sb = new StringBuilder();
+        int shown = Math.min(names.size(), 8);
+        for (int i = 0; i < shown; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(names.get(i));
+        }
+        if (names.size() > shown)
+            sb.append(", +").append(names.size() - shown);
+        return sb.toString();
+    }
+
+    private void deleteLast() {
+        synchronized (stateLock) {
+            if (busy || loading) return;
+            busy = true;
+        }
+        setBusyUi(true);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                List<String> docs = library.list(false);
+                List<String> skills = library.list(true);
+                String msg;
+                // Dernier skill d'abord, sinon dernier document.
+                if (!skills.isEmpty()) {
+                    String name = skills.get(skills.size() - 1);
+                    msg = library.delete(true, name)
+                            ? "Skill supprime : " + name
+                            : "Suppression impossible : " + name;
+                    if (skillMode >= library.list(true).size())
+                        skillMode = -2;
+                } else if (!docs.isEmpty()) {
+                    String name = docs.get(docs.size() - 1);
+                    msg = library.delete(false, name)
+                            ? "Document supprime : " + name
+                            : "Suppression impossible : " + name;
+                } else {
+                    msg = "Bibliotheque vide, rien a supprimer.";
+                }
+                rebuildIndex();
+                synchronized (stateLock) { busy = false; }
+                setBusyUi(false);
+                refreshLibrary();
+                setStatus(msg);
+            }
+        }).start();
+    }
+
+    private void cycleSkillMode() {
+        List<String> skills = library.list(true);
+        // auto (-2) -> aucun (-1) -> chaque skill -> auto
+        if (skillMode == -2) skillMode = -1;
+        else if (skillMode == -1 && !skills.isEmpty()) skillMode = 0;
+        else if (skillMode >= 0 && skillMode + 1 < skills.size())
+            skillMode++;
+        else skillMode = -2;
+        String label = skillMode == -2 ? "Skill : auto"
+                : skillMode == -1 ? "Skill : aucun"
+                : "Skill : " + skills.get(skillMode);
+        skillModeButton.setText(label);
+        setStatus(label);
+    }
+
+    /**
+     * Skill applicable : manuel si choisi, sinon auto par
+     * recouvrement lexical >= seuil. Retourne {nom, contenu}
+     * ou null. Contenu borne au budget.
+     */
+    private String[] pickSkill(String query) {
+        List<String> skills = library.list(true);
+        if (skills.isEmpty() || skillMode == -1) return null;
+        try {
+            if (skillMode >= 0 && skillMode < skills.size()) {
+                String name = skills.get(skillMode);
+                return new String[] { name,
+                        truncate(library.read(true, name),
+                                SKILL_BUDGET_CHARS) };
+            }
+            String bestName = null, bestText = null;
+            double best = 0;
+            for (String name : skills) {
+                String text = library.read(true, name);
+                double score = Bm25.overlapScore(query,
+                        name + " " + text);
+                if (score > best) {
+                    best = score; bestName = name; bestText = text;
+                }
+            }
+            if (bestName != null && best >= SKILL_AUTO_THRESHOLD)
+                return new String[] { bestName,
+                        truncate(bestText, SKILL_BUDGET_CHARS) };
+        } catch (Exception ignored) { }
+        return null;
+    }
+
+    private static String truncate(String text, int max) {
+        if (text == null) return "";
+        return text.length() <= max ? text : text.substring(0, max);
+    }
+
+    /**
+     * Prompt augmente : skill actif + extraits RAG sources +
+     * question. Retourne {promptNatif, resumeSources}.
+     */
+    private String[] buildPrompt(String query, boolean useRag) {
+        StringBuilder sb = new StringBuilder();
+        StringBuilder sources = new StringBuilder();
+        String[] skill = pickSkill(query);
+        activeSkillName = skill == null ? "" : skill[0];
+        if (skill != null) {
+            sb.append("[Skill actif : ").append(skill[0])
+              .append("]\nSuis ces instructions :\n")
+              .append(skill[1]).append("\n\n");
+            sources.append("skill ").append(skill[0]);
+        }
+        if (useRag) {
+            List<Bm25.Hit> hits;
+            synchronized (bm25) { hits = bm25.search(query, RAG_TOP); }
+            int budget = RAG_BUDGET_CHARS;
+            StringBuilder rag = new StringBuilder();
+            for (Bm25.Hit h : hits) {
+                if (budget <= 0) break;
+                String piece = truncate(h.chunk.text, budget);
+                rag.append("[Source : ").append(h.chunk.source)
+                   .append("]\n").append(piece).append("\n\n");
+                budget -= piece.length();
+                if (sources.length() > 0) sources.append(", ");
+                sources.append(h.chunk.source);
+            }
+            if (rag.length() > 0) {
+                sb.append("Extraits de la bibliotheque locale, "
+                        + "utilise-les si pertinents et cite la "
+                        + "source :\n").append(rag);
+            }
+        }
+        sb.append("Question : ").append(query);
+        return new String[] { sb.toString(), sources.toString() };
+    }
+
+    private void createSkill() {
+        final String subject = promptView.getText().toString().trim();
+        if (subject.isEmpty()) {
+            setStatus("Ecrivez d'abord le sujet du skill ci-dessus.");
+            return;
+        }
+        String instruction = "Redige un skill Markdown structure pour : "
+                + subject + "\nFormat exact :\n# Nom du skill\n"
+                + "## Description\nUne phrase : resultat et quand "
+                + "l'utiliser.\n## Methode\nEtapes numerotees, "
+                + "concretes.\n## Garde-fous\nLimites et erreurs a "
+                + "eviter.\nReponds uniquement avec le Markdown du "
+                + "skill, en francais, sans preambule.";
+        generate("Creer un skill : " + subject, instruction, true);
+    }
+
+    private void saveSkillDraft() {
+        final String draft = draftView.getText().toString().trim();
+        if (draft.isEmpty()) {
+            setStatus("Aucun brouillon a enregistrer.");
+            return;
+        }
+        synchronized (stateLock) {
+            if (busy || loading) return;
+            busy = true;
+        }
+        setBusyUi(true);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String msg;
+                try {
+                    String title = "skill";
+                    for (String line : draft.split("\n")) {
+                        String t = line.trim();
+                        if (t.startsWith("#")) {
+                            title = t.replaceAll("^#+\\s*", "");
+                            break;
+                        }
+                        if (!t.isEmpty()) { title = t; break; }
+                    }
+                    String saved = library.save(true,
+                            Library.slug(title), draft);
+                    msg = "Skill enregistre : " + saved
+                            + " (reutilisable immediatement)";
+                } catch (Exception e) {
+                    msg = "Enregistrement refuse : " + e.getMessage();
+                }
+                synchronized (stateLock) { busy = false; }
+                setBusyUi(false);
+                refreshLibrary();
+                setStatus(msg);
+            }
+        }).start();
+    }
+
     private void send() {
         final String prompt = promptView.getText().toString().trim();
         if (prompt.isEmpty()) return;
+        final boolean useRag = ragCheck.isChecked();
+        // Construction du prompt augmente hors UI (lecture skills,
+        // recherche BM25) puis generation.
+        synchronized (stateLock) {
+            if (busy || loading || !modelReady) return;
+            busy = true;
+        }
+        setBusyUi(true);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String[] built = buildPrompt(prompt, useRag);
+                synchronized (stateLock) { busy = false; }
+                generate(prompt, built[0], false, built[1]);
+            }
+        }).start();
+    }
+
+    private void generate(String display, String nativePrompt,
+                          boolean captureDraft) {
+        generate(display, nativePrompt, captureDraft, "");
+    }
+
+    private void generate(final String display,
+                          final String nativePrompt,
+                          final boolean captureDraft,
+                          final String sources) {
         synchronized (stateLock) {
             if (busy || loading || !modelReady) return;
             busy = true;
             generating = true;
         }
-        promptView.setText("");
-        chatView.append("\nVous : " + prompt + "\n\nAssistant : ");
-        scrollToBottom();
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                promptView.setText("");
+                chatView.append("\nVous : " + display + "\n"
+                        + (sources.isEmpty() ? ""
+                            : "[Sources : " + sources + "]\n")
+                        + "\nAssistant : ");
+                scrollToBottom();
+            }
+        });
         setBusyUi(true);
         final String before = battery();
         setStatus("Generation... " + before);
+        synchronized (capture) { capture.setLength(0); }
+        capturing = captureDraft;
         new Thread(new Runnable() {
             @Override public void run() {
-                String result = nativeGenerate(prompt, MAX_TOKENS);
+                String result = nativeGenerate(nativePrompt, MAX_TOKENS);
+                capturing = false;
                 synchronized (stateLock) { busy = false; generating = false; }
                 setBusyUi(false);
+                final String draft;
+                synchronized (capture) { draft = capture.toString(); }
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         chatView.append("\n");
                         scrollToBottom();
+                        if (captureDraft && !draft.trim().isEmpty()) {
+                            draftView.setText(draft.trim());
+                        }
                     }
                 });
+                if (captureDraft) {
+                    setStatus("Brouillon de skill pret : relisez, "
+                            + "corrigez, puis Enregistrer le skill. "
+                            + battery());
+                    return;
+                }
                 if (result != null && result.startsWith("ERREUR")) {
                     setStatus(result + " " + battery());
                 } else if (result != null) {
