@@ -1,4 +1,4 @@
-# ia-local v2.2 — app Android, mémoire locale, sélection de skill stricte
+# ia-local v2.3 labo — app Android, mémoire locale, réglages de test
 
 Chat 100 % local avec Luth-1.7B-Instruct quantifié Q4 g32, moteur
 maison C++ (kernel SDOT NEON x4 lignes, 2 threads gros cœurs,
@@ -44,6 +44,8 @@ elle-même.
   binaire rejeté, suppression, persistance entre lancements).
 - `src/re/celimene/ialocal/app/SkillSelect.java` : sélection auto
   de skill stricte, logique pure testable hors appareil.
+- `src/re/celimene/ialocal/app/Lab.java` : réglages labo v2.3 et
+  commandes explicites, logique pure testable hors appareil.
 - `src/re/celimene/ialocal/app/Bm25.java` : RAG lexical BM25 maison
   (extraits ~600 caractères, recouvrement 100, index inversé en
   mémoire reconstruit au lancement, top 3, budget 2 400 caractères,
@@ -82,13 +84,45 @@ elle-même.
 - `assets/tokenizer.bin` : tables BPE Qwen.
 - `.github/workflows/build-v1.yml` : à placer à la racine du dépôt
   (`.github/workflows/`), le projet vivant dans `android/`.
-  Concurrency cancel-in-progress, caches NDK/Gradle, release `v2.2`
+  Concurrency cancel-in-progress, caches NDK/Gradle, release `v2.3`
   avec l'APK uniquement.
 
 `applicationId` : `re.celimene.ialocal.app`, distinct du benchmark
 (`re.celimene.ialocal`) pour éviter tout conflit de signature.
-versionCode 6, versionName 2.2, compile/target 34, min 26,
+versionCode 7, versionName 2.3, compile/target 34, min 26,
 arm64-v8a uniquement, AGP 8.5.2, NDK 26.1.10909125, CMake 3.22.1.
+
+## Réglages labo et commandes explicites (v2.3)
+
+Demande utilisateur 2027-01-02 : savoir si Luth utilise
+skills/documents quand on le lui dit, sinon version de test
+paramétrable. Section « Réglages labo » dans l'app : prompt
+système éditable (défaut « Tu es un assistant utile, concis et
+en français. », borné 2 000 caractères, bouton Défauts),
+température 0–1,5, top_p 0–1, top_k 0–100, intensité
+anti-répétition 0–2 (0 = pénalités et no-repeat-4gram off, le
+filet anti-boucle reste actif ; 1 = réglages v2.1 validés ;
+2 = double), max tokens 64–1024 (création de skill : au moins
+512). Valeurs bornées des deux côtés Java et natif, persistées
+en SharedPreferences, appliquées via `nativeSetParams` au
+chargement et au bouton Appliquer. Changer le prompt système
+après le premier tour réinitialise le KV (l'ancien système y
+est déjà prefill) ; les paramètres de sampling s'appliquent au
+tour suivant sans reset.
+
+Commandes explicites dans le message, pour ce tour seulement :
+« utilise tes skills » force la sélection auto même en mode
+aucun/manuel, « utilise le skill X » force le skill nommé
+(correspondance sur le nom, insensible aux accents ; introuvable
+ou ambigu = signalé, aucun skill injecté), « utilise tes
+documents » / « cherche dans tes documents » force le RAG même
+si l'interrupteur est éteint. Sans commande, comportement v2.2
+inchangé. Le résumé des sources dit ce qui a été forcé, et
+chaque tour affiche un diagnostic : skill injecté ou aucun,
+nombre d'extraits RAG, taille du prompt injecté en caractères,
+paramètres de sampling utilisés. Bouton « Nouvelle
+conversation (reset KV) » : KV et historique anti-répétition
+vidés (vérifié côté natif, `reset_session`).
 
 ## Durcissement moteur (remarques vérificateur)
 

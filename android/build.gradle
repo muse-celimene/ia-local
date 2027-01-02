@@ -1,4 +1,4 @@
-// ia-local v2.2 : projet Android mono-module, sans wrapper
+// ia-local v2.3 : projet Android mono-module, sans wrapper
 // (Gradle fourni par GitHub Actions). Aucune dependance externe.
 buildscript {
     repositories {
@@ -28,8 +28,8 @@ android {
         applicationId 're.celimene.ialocal.app'
         minSdk 26
         targetSdk 34
-        versionCode 6
-        versionName '2.2'
+        versionCode 7
+        versionName '2.3'
         ndk {
             abiFilters 'arm64-v8a'
         }
