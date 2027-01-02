@@ -1,4 +1,4 @@
-name: Build APK v1.1
+name: Build APK v1.2
 
 # A placer a la racine du depot (.github/workflows/build-v1.yml),
 # le projet Android vivant dans android/. Les uploads web par
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   build:
-    name: APK v1.1 debug
+    name: APK v1.2 debug
     runs-on: ubuntu-latest
     steps:
       - name: Recuperer le code
@@ -55,13 +55,13 @@ jobs:
         working-directory: android
         run: gradle assembleDebug --stacktrace
 
-      - name: Nommer l'APK v1.1
-        run: mv android/build/outputs/apk/debug/*.apk android/build/outputs/apk/debug/ia-local-v1.1-debug.apk
+      - name: Nommer l'APK v1.2
+        run: mv android/build/outputs/apk/debug/*.apk android/build/outputs/apk/debug/ia-local-v1.2-debug.apk
 
       - name: Publier l'APK
         uses: actions/upload-artifact@v4
         with:
-          name: ia-local-v1.1-apk
+          name: ia-local-v1.2-apk
           path: android/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
@@ -69,10 +69,10 @@ jobs:
       # livre en 5 parties de 256 Mio max, choisies ensemble
       # dans l'app via le selecteur de fichiers (ou pack entier),
       # reassemblees puis verifiees taille + SHA-256.
-      - name: Release APK v1.1
+      - name: Release APK v1.2
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.1
-          name: ia-local v1.1
-          body: "ia-local v1.1 : chat 100 % local Luth-1.7B Q4 sur Galaxy SM-A715F/DS. Aucune permission. Le pack modele est livre en 5 parties luth-1.7b-q4.ialocal.part00 a part04 (4 x 268 435 456 octets + 2 054 528 octets) : telechargez les 5, puis dans l'app selectionnez les 5 fichiers ensemble ; l'app les trie, verifie chaque taille, les reassemble et controle le SHA-256 final 6e11065e0ab07bf595d65decf996fd47dcd810967769b392da405f61fa328f40. Le pack entier en un seul fichier (1 075 796 352 octets) est aussi accepte. Le pack n'est pas dans l'APK."
+          tag_name: v1.2
+          name: ia-local v1.2
+          body: "ia-local v1.2 : chat 100 % local Luth-1.7B Q4 sur Galaxy SM-A715F/DS. Aucune permission. Le pack modele est livre en 5 parties luth-1.7b-q4.ialocal.part00 a part04 (4 x 268 435 456 octets + 2 054 528 octets) : telechargez les 5, puis dans l'app selectionnez les 5 fichiers ensemble ; l'app les trie, verifie chaque taille, les reassemble et controle le SHA-256 final 6e11065e0ab07bf595d65decf996fd47dcd810967769b392da405f61fa328f40. Le pack entier en un seul fichier (1 075 796 352 octets) est aussi accepte. Le pack n'est pas dans l'APK."
           files: android/build/outputs/apk/debug/*.apk
