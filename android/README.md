@@ -1,4 +1,4 @@
-# ia-local v2.4 UX onglets — app Android, mémoire locale, réglages de test
+# ia-local v2.5 persistance, skills guides, synthese de contexte — app Android, mémoire locale, réglages de test
 
 Chat 100 % local avec Luth-1.7B-Instruct quantifié Q4 g32, moteur
 maison C++ (kernel SDOT NEON x4 lignes, 2 threads gros cœurs,
@@ -202,3 +202,40 @@ vidés (vérifié côté natif, `reset_session`).
 - Non testé localement (pas de SDK/NDK/javac ici, aucun
   téléchargement) : compilation Android réelle, validée par le
   build GitHub Actions ; comportement SAF sur l'appareil.
+
+
+## Persistance, skills guidés, synthèse (v2.5)
+
+- Réduire puis rappeler l'app ne réinitialise plus rien :
+  conversation affichée, brouillons (message, sujet, skill,
+  synthèse), onglet courant, interrupteur RAG, mode skill et
+  réglages labo sont sauvegardés (`onPause`, fin de tour) et
+  restaurés au retour/relance ; le pack interne est rechargé
+  automatiquement. `configChanges` couvre orientation/clavier.
+- Arrière-plan honnête : la génération continue sur son thread
+  quand l'app est réduite et le résultat s'affiche au retour,
+  tant qu'Android ne tue pas le processus. Aucun service, aucune
+  permission : si le processus est tué (mémoire, batterie),
+  l'état est restauré avec un message « génération
+  interrompue », la demande est à relancer.
+- Création de skill guidée : gabarit imposé (titre,
+  ## Déclencheur, ## Méthode, ## Exemple, ## Garde-fous),
+  validation avant sauvegarde (sections présentes et dans
+  l'ordre, 200-6 000 caractères), bouton « Tester le skill
+  créé » avant enregistrement, sauvegarde toujours après
+  validation utilisateur.
+- Synthèse de contexte : bouton dans Bibliothèque, Luth produit
+  un résumé structuré (Faits, Décisions, Préférences, En cours)
+  éditable, enregistré comme document `contexte.md`
+  (écrasement), injectable automatiquement au premier message
+  d'une nouvelle conversation (interrupteur). La synthèse se
+  fait en session neuve : texte capturé, KV réinitialisé avant
+  et après (conversation affichée conservée), extrait borné à
+  3 600 caractères et sortie à 384 tokens pour tenir dans le
+  contexte de 2 048 tokens même sur une longue conversation.
+- Restauration honnête : le KV modèle n'est jamais restauré.
+  Conversation restaurée non vide = `contexte.md` réinjecté au
+  premier message s'il existe et si l'interrupteur est actif,
+  sinon avertissement explicite « mémoire modèle vide » dans la
+  conversation et le statut. L'armement d'injection
+  (`pending_context`) est persisté.
