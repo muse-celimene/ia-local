@@ -28,9 +28,10 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * ia-local v2.0 : chat 100 % local avec Luth-1.7B Q4,
+ * ia-local v2.1 : chat 100 % local avec Luth-1.7B Q4,
  * memoire locale (bibliotheque SAF, RAG BM25, skills Markdown,
- * creation de skill validee par l'utilisateur).
+ * creation de skill validee par l'utilisateur), anti-repetition
+ * natif (penalites, no-repeat-4gram, arret anti-boucle).
  *
  * Aucune permission : le pack modele (1,08 Go) est choisi par
  * l'utilisateur via le Storage Access Framework
@@ -67,7 +68,12 @@ public class MainActivity extends Activity {
     private static final int PART_COUNT = 5;
     private static final long PART_SIZE = 268435456L;
     private static final long LAST_PART_SIZE = 2054528L;
-    private static final int MAX_TOKENS = 512;
+    // v2.1 : plafond reduit 512 -> 384 (boucle Galaxy du
+    // 2027-01-02 : 239 tokens de motif repete). La creation de
+    // skill garde 512 pour ne pas tronquer un brouillon
+    // Markdown structure.
+    private static final int MAX_TOKENS = 384;
+    private static final int SKILL_MAX_TOKENS = 512;
     // Tokenizer versionne par empreinte : un asset mis a jour dans
     // un nouvel APK ne reutilise jamais l'ancien fichier extrait,
     // et tout fichier extrait est verifie taille + SHA-256.
@@ -139,7 +145,7 @@ public class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("ia-local v2.0 — Luth-1.7B, memoire locale");
+        title.setText("ia-local v2.1 — Luth-1.7B, memoire locale");
         title.setTextSize(20);
         root.addView(title);
 
@@ -1040,7 +1046,9 @@ public class MainActivity extends Activity {
         capturing = captureDraft;
         new Thread(new Runnable() {
             @Override public void run() {
-                String result = nativeGenerate(nativePrompt, MAX_TOKENS);
+                String result = nativeGenerate(nativePrompt,
+                        captureDraft ? SKILL_MAX_TOKENS
+                                     : MAX_TOKENS);
                 capturing = false;
                 synchronized (stateLock) { busy = false; generating = false; }
                 setBusyUi(false);
@@ -1055,21 +1063,31 @@ public class MainActivity extends Activity {
                         }
                     }
                 });
+                // Bilan natif : tokens|secondes|tok_s, plus
+                // "|boucle" si l'arret anti-boucle v2.1 a coupe.
+                boolean loopStop = result != null
+                        && result.endsWith("|boucle");
                 if (captureDraft) {
                     setStatus("Brouillon de skill pret : relisez, "
-                            + "corrigez, puis Enregistrer le skill. "
-                            + battery());
+                            + "corrigez, puis Enregistrer le skill."
+                            + (loopStop
+                                ? " (Arret anti-boucle : brouillon"
+                                  + " peut-etre tronque.)" : "")
+                            + " " + battery());
                     return;
                 }
                 if (result != null && result.startsWith("ERREUR")) {
                     setStatus(result + " " + battery());
                 } else if (result != null) {
                     String[] parts = result.split("\\|");
-                    if (parts.length == 3) {
+                    if (parts.length >= 3) {
                         setStatus(String.format(Locale.FRANCE,
-                                "%s tokens en %s s = %s tok/s. Avant : %s"
-                                + " Apres : %s",
+                                "%s tokens en %s s = %s tok/s.%s"
+                                + " Avant : %s Apres : %s",
                                 parts[0], parts[1], parts[2],
+                                loopStop ? " Arret anti-boucle"
+                                        + " (repetition detectee)."
+                                        : "",
                                 before, battery()));
                     } else {
                         setStatus("Termine. " + battery());
