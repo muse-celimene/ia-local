@@ -1,4 +1,4 @@
-# ia-local v1 — app Android
+# ia-local v1.1 — app Android
 
 Chat 100 % local avec Luth-1.7B-Instruct quantifié Q4 g32, moteur
 maison C++ (kernel SDOT NEON x4 lignes, 2 threads gros cœurs,
@@ -10,17 +10,23 @@ particulier aucun réseau : le mode avion est l'état normal.
 L'APK ne contient pas le modèle. Le pack `luth-1.7b-q4.ialocal`
 (1 075 796 352 octets, SHA-256
 `6e11065e0ab07bf595d65decf996fd47dcd810967769b392da405f61fa328f40`)
-est livré séparément : dans l'app, « Choisir le pack modèle » ouvre
-le sélecteur de fichiers Android (Storage Access Framework, aucune
-permission stockage), copie en stockage interne avec progression,
-puis vérifie taille et SHA-256 avant chargement. Tout fichier non
-conforme est rejeté et supprimé. Le tokenizer (3,4 Mo) est un asset
-de l'APK, extrait au premier lancement.
-
-Choix de livraison du pack à trancher avant publication (décision
-ultérieure) : asset de release GitHub séparé (limite 2 Go par
-fichier, compatible), ou transfert direct sur le téléphone. Dans
-les deux cas, l'app ne télécharge rien elle-même.
+est livré en 5 parties de 256 Mio max :
+`luth-1.7b-q4.ialocal.part00` à `part03` (268 435 456 octets
+chacune) et `part04` (2 054 528 octets). Dans l'app,
+« Choisir le pack ou ses 5 parties » ouvre le sélecteur de
+fichiers Android (Storage Access Framework, sélection multiple,
+aucune permission stockage) : sélectionnez les 5 parties
+ensemble (appui long puis cocher les 5). L'app les trie par nom
+affiché, exige exactement part00..part04, vérifie la taille
+exacte de chaque partie (déclarée puis pendant la copie,
+plafonnée par partie et au total), les concatène en flux vers
+un temporaire avec progression, puis vérifie le SHA-256 final
+avant renommage et chargement. Partie manquante, en trop,
+mauvais nom ou mauvaise taille : rejet propre, temporaire
+supprimé. Le pack entier en un seul fichier reste accepté
+(même vérification). Le tokenizer (3,4 Mo) est un asset de
+l'APK, extrait au premier lancement. L'app ne télécharge rien
+elle-même.
 
 ## Structure
 
@@ -33,12 +39,12 @@ les deux cas, l'app ne télécharge rien elle-même.
 - `assets/tokenizer.bin` : tables BPE Qwen.
 - `.github/workflows/build-v1.yml` : à placer à la racine du dépôt
   (`.github/workflows/`), le projet vivant dans `android/`.
-  Concurrency cancel-in-progress, caches NDK/Gradle, release `v1.0`
+  Concurrency cancel-in-progress, caches NDK/Gradle, release `v1.1`
   avec l'APK uniquement.
 
 `applicationId` : `re.celimene.ialocal.app`, distinct du benchmark
 (`re.celimene.ialocal`) pour éviter tout conflit de signature.
-versionCode 1, versionName 1.0, compile/target 34, min 26,
+versionCode 2, versionName 1.1, compile/target 34, min 26,
 arm64-v8a uniquement, AGP 8.5.2, NDK 26.1.10909125, CMake 3.22.1.
 
 ## Durcissement moteur (remarques vérificateur)
