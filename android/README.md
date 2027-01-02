@@ -1,4 +1,4 @@
-# ia-local v1.2 — app Android
+# ia-local v2.0 — app Android, mémoire locale
 
 Chat 100 % local avec Luth-1.7B-Instruct quantifié Q4 g32, moteur
 maison C++ (kernel SDOT NEON x4 lignes, 2 threads gros cœurs,
@@ -36,19 +36,34 @@ elle-même.
 
 - `src/re/celimene/ialocal/app/MainActivity.java` : UI Java pure,
   aucun AndroidX. État du pack, chat en streaming, envoyer/stop,
-  nouvelle conversation, tok/s et température batterie avant/après.
+  nouvelle conversation, tok/s et température batterie avant/après,
+  bibliothèque locale, RAG, skills, création de skill.
+- `src/re/celimene/ialocal/app/Library.java` : documents et skills
+  Markdown en stockage interne (import SAF text/* multi-sélection,
+  512 Ko/fichier, 20 Mo total, 200 fichiers/dossier, noms assainis,
+  binaire rejeté, suppression, persistance entre lancements).
+- `src/re/celimene/ialocal/app/Bm25.java` : RAG lexical BM25 maison
+  (extraits ~600 caractères, recouvrement 100, index inversé en
+  mémoire reconstruit au lancement, top 3, budget 2 400 caractères,
+  sources affichées, interrupteur RAG). Skills : sélection auto par
+  recouvrement lexical (seuil 0,25) ou manuelle (bouton cyclique
+  auto/aucun/chaque skill), instructions injectées en préfixe
+  (budget 3 000 caractères), skill actif affiché dans les sources.
+  Création de skill : sujet saisi, brouillon Markdown structuré
+  généré par le modèle, éditable, enregistré seulement après
+  validation utilisateur, réutilisable immédiatement.
 - `cpp/` : moteur durci (copie de `../engine/`) + `jni.cpp`.
   Session unique sous mutex, génération annulable, exceptions
   rattrapées à la frontière JNI, conversions UTF-8/UTF-16 propres.
 - `assets/tokenizer.bin` : tables BPE Qwen.
 - `.github/workflows/build-v1.yml` : à placer à la racine du dépôt
   (`.github/workflows/`), le projet vivant dans `android/`.
-  Concurrency cancel-in-progress, caches NDK/Gradle, release `v1.2`
+  Concurrency cancel-in-progress, caches NDK/Gradle, release `v2.0`
   avec l'APK uniquement.
 
 `applicationId` : `re.celimene.ialocal.app`, distinct du benchmark
 (`re.celimene.ialocal`) pour éviter tout conflit de signature.
-versionCode 3, versionName 1.2, compile/target 34, min 26,
+versionCode 4, versionName 2.0, compile/target 34, min 26,
 arm64-v8a uniquement, AGP 8.5.2, NDK 26.1.10909125, CMake 3.22.1.
 
 ## Durcissement moteur (remarques vérificateur)
