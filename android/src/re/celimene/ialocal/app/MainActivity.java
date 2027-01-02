@@ -29,14 +29,17 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * ia-local v2.3 labo : chat 100 % local avec Luth-1.7B Q4,
+ * ia-local v2.4 UX onglets : chat 100 % local avec Luth-1.7B Q4,
  * memoire locale (bibliotheque SAF, RAG BM25, skills Markdown,
  * creation de skill validee par l'utilisateur), anti-repetition
  * natif, selection auto de skill stricte (SkillSelect),
  * reglages labo persistants (prompt systeme, temperature,
  * top_p/top_k, intensite anti-repetition, max tokens),
  * commandes explicites « utilise tes skills/documents » et
- * diagnostic par tour (Lab).
+ * diagnostic par tour (Lab). v2.4 : navigation par onglets
+ * Chat | Bibliotheque | Reglages, chat prioritaire plein ecran,
+ * reponse en streaming visible, diagnostic replie sous la
+ * reponse, compteur « reponse : N tokens » (prompt non compte).
  *
  * Aucune permission : le pack modele (1,08 Go) est choisi par
  * l'utilisateur via le Storage Access Framework
@@ -103,6 +106,15 @@ public class MainActivity extends Activity {
     private native String nativeReset();
 
     private TextView statusView;
+    private TextView libraryStatusView;
+    private TextView settingsStatusView;
+    private LinearLayout chatPage;
+    private LinearLayout libraryPage;
+    private LinearLayout settingsPage;
+    private Button chatTabButton;
+    private Button libraryTabButton;
+    private Button settingsTabButton;
+    private EditText skillSubjectView;
     private TextView chatView;
     private ScrollView chatScroll;
     private EditText promptView;
@@ -167,40 +179,98 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        library = new Library(getFilesDir());
+        loadLabPrefs();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = (int) (16 * getResources().getDisplayMetrics().density);
+        int pad = (int) (12 * getResources().getDisplayMetrics().density);
         root.setPadding(pad, pad, pad, pad);
 
-        TextView title = new TextView(this);
-        title.setText("ia-local v2.3 labo — Luth-1.7B, memoire locale");
-        title.setTextSize(20);
-        root.addView(title);
+        // Onglets en haut : Chat prioritaire et par defaut.
+        LinearLayout tabs = new LinearLayout(this);
+        tabs.setOrientation(LinearLayout.HORIZONTAL);
+        chatTabButton = tabButton(tabs, "Chat", 0);
+        libraryTabButton = tabButton(tabs, "Bibliotheque", 1);
+        settingsTabButton = tabButton(tabs, "Reglages", 2);
+        root.addView(tabs);
 
+        LinearLayout pages = new LinearLayout(this);
+        pages.setOrientation(LinearLayout.VERTICAL);
+        root.addView(pages, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // ---- Onglet Chat : conversation presque plein ecran,
+        // message + Envoyer/Stop toujours visibles en bas.
+        chatPage = new LinearLayout(this);
+        chatPage.setOrientation(LinearLayout.VERTICAL);
         statusView = new TextView(this);
-        statusView.setText("Verification du pack...");
-        root.addView(statusView);
-
-        chooseButton = new Button(this);
-        chooseButton.setText("Choisir le pack ou ses 5 parties");
-        chooseButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { choosePack(); }
+        statusView.setText("ia-local v2.4 — verification du pack...");
+        statusView.setTextSize(13);
+        statusView.setSingleLine(true);
+        statusView.setEllipsize(
+                android.text.TextUtils.TruncateAt.END);
+        chatPage.addView(statusView);
+        chatView = new TextView(this);
+        chatView.setTextSize(16);
+        chatView.setTextIsSelectable(true);
+        chatScroll = new ScrollView(this);
+        chatScroll.setFillViewport(true);
+        chatScroll.addView(chatView);
+        chatPage.addView(chatScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        promptView = new EditText(this);
+        promptView.setHint("Votre message...");
+        promptView.setMinLines(1);
+        promptView.setMaxLines(4);
+        chatPage.addView(promptView);
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        sendButton = new Button(this);
+        sendButton.setText("Envoyer");
+        sendButton.setEnabled(false);
+        sendButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { send(); }
         });
-        root.addView(chooseButton);
+        row.addView(sendButton, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        stopButton = new Button(this);
+        stopButton.setText("Stop");
+        stopButton.setEnabled(false);
+        stopButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { nativeStop(); }
+        });
+        row.addView(stopButton);
+        resetButton = new Button(this);
+        resetButton.setText("Nouvelle conversation");
+        resetButton.setEnabled(false);
+        resetButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                synchronized (stateLock) {
+                    if (busy || loading || !modelReady) return;
+                }
+                String err = nativeReset();
+                if (err == null) {
+                    chatView.setText("");
+                    setStatus("Nouvelle conversation : KV vide. "
+                            + battery());
+                } else {
+                    setStatus("Reset refuse : " + err);
+                }
+            }
+        });
+        row.addView(resetButton);
+        chatPage.addView(row);
+        pages.addView(chatPage, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT));
 
-        TextView help = new TextView(this);
-        help.setText("Pack livre en 5 parties "
-                + "luth-1.7b-q4.ialocal.part00 a part04 : "
-                + "telechargez les 5, puis ici appui long sur la "
-                + "premiere et selectionnez les 5 fichiers. "
-                + "L'app les trie, verifie chaque taille, les "
-                + "reassemble et controle le SHA-256 final. "
-                + "Le pack entier en un seul fichier est aussi "
-                + "accepte.");
-        root.addView(help);
-
-        library = new Library(getFilesDir());
+        // ---- Onglet Bibliotheque : docs/skills, RAG, creation.
+        libraryPage = new LinearLayout(this);
+        libraryPage.setOrientation(LinearLayout.VERTICAL);
+        libraryStatusView = new TextView(this);
+        libraryStatusView.setTextSize(13);
+        libraryPage.addView(libraryStatusView);
         LinearLayout libRow = new LinearLayout(this);
         libRow.setOrientation(LinearLayout.HORIZONTAL);
         docsButton = new Button(this);
@@ -221,8 +291,7 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { deleteLast(); }
         });
         libRow.addView(deleteButton);
-        root.addView(libRow);
-
+        libraryPage.addView(libRow);
         LinearLayout ragRow = new LinearLayout(this);
         ragRow.setOrientation(LinearLayout.HORIZONTAL);
         ragCheck = new CheckBox(this);
@@ -235,34 +304,85 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { cycleSkillMode(); }
         });
         ragRow.addView(skillModeButton);
-        root.addView(ragRow);
-
+        libraryPage.addView(ragRow);
         libraryView = new TextView(this);
         libraryView.setTextSize(13);
-        root.addView(libraryView);
+        libraryPage.addView(libraryView);
+        skillSubjectView = new EditText(this);
+        skillSubjectView.setHint("Sujet du skill a creer...");
+        libraryPage.addView(skillSubjectView);
+        LinearLayout skillRow = new LinearLayout(this);
+        skillRow.setOrientation(LinearLayout.HORIZONTAL);
+        createSkillButton = new Button(this);
+        createSkillButton.setText("Creer un skill");
+        createSkillButton.setEnabled(false);
+        createSkillButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { createSkill(); }
+        });
+        skillRow.addView(createSkillButton);
+        saveSkillButton = new Button(this);
+        saveSkillButton.setText("Enregistrer le skill");
+        saveSkillButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { saveSkillDraft(); }
+        });
+        skillRow.addView(saveSkillButton);
+        libraryPage.addView(skillRow);
+        draftView = new EditText(this);
+        draftView.setHint("Brouillon de skill editable, enregistre "
+                + "seulement apres votre validation...");
+        draftView.setMinLines(3);
+        draftView.setMaxLines(8);
+        libraryPage.addView(draftView);
+        ScrollView libraryScroll = new ScrollView(this);
+        libraryScroll.addView(libraryPage);
+        pages.addView(libraryScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT));
 
-        // Section reglages labo v2.3 : valeurs bornees,
-        // persistees, appliquees via JNI. Changer le prompt
-        // systeme repart d'une conversation vide cote natif.
+        // ---- Onglet Reglages : pack/modele + labo.
+        settingsPage = new LinearLayout(this);
+        settingsPage.setOrientation(LinearLayout.VERTICAL);
+        TextView title = new TextView(this);
+        title.setText("ia-local v2.4 — Luth-1.7B, memoire locale");
+        title.setTextSize(18);
+        settingsPage.addView(title);
+        settingsStatusView = new TextView(this);
+        settingsStatusView.setTextSize(13);
+        settingsPage.addView(settingsStatusView);
+        chooseButton = new Button(this);
+        chooseButton.setText("Choisir le pack ou ses 5 parties");
+        chooseButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { choosePack(); }
+        });
+        settingsPage.addView(chooseButton);
+        TextView help = new TextView(this);
+        help.setText("Pack livre en 5 parties "
+                + "luth-1.7b-q4.ialocal.part00 a part04 : "
+                + "telechargez les 5, puis ici appui long sur la "
+                + "premiere et selectionnez les 5 fichiers. "
+                + "L'app les trie, verifie chaque taille, les "
+                + "reassemble et controle le SHA-256 final. "
+                + "Le pack entier en un seul fichier est aussi "
+                + "accepte.");
+        settingsPage.addView(help);
         TextView labTitle = new TextView(this);
         labTitle.setText("Reglages labo (prompt systeme, "
                 + "temperature 0-1,5, top_p 0-1, top_k 0-100, "
                 + "anti-repetition 0-2, max tokens 64-1024)");
         labTitle.setTextSize(13);
-        root.addView(labTitle);
-        loadLabPrefs();
+        settingsPage.addView(labTitle);
         systemView = new EditText(this);
         systemView.setHint("Prompt systeme");
         systemView.setMinLines(1);
         systemView.setMaxLines(3);
         systemView.setText(labSystem);
-        root.addView(systemView);
+        settingsPage.addView(systemView);
         LinearLayout labRow1 = new LinearLayout(this);
         labRow1.setOrientation(LinearLayout.HORIZONTAL);
         tempView = labField(labRow1, "temp", labTemp);
         topPView = labField(labRow1, "top_p", labTopP);
         topKView = labField(labRow1, "top_k", labTopK);
-        root.addView(labRow1);
+        settingsPage.addView(labRow1);
         LinearLayout labRow2 = new LinearLayout(this);
         labRow2.setOrientation(LinearLayout.HORIZONTAL);
         repView = labField(labRow2, "anti-rep", labRep);
@@ -280,84 +400,49 @@ public class MainActivity extends Activity {
             @Override public void onClick(View v) { resetLab(); }
         });
         labRow2.addView(resetLabButton);
-        root.addView(labRow2);
-
-        chatView = new TextView(this);
-        chatView.setTextSize(16);
-        chatView.setTextIsSelectable(true);
-        chatScroll = new ScrollView(this);
-        chatScroll.addView(chatView);
-        root.addView(chatScroll, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
-
-        promptView = new EditText(this);
-        promptView.setHint("Votre message...");
-        root.addView(promptView);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        sendButton = new Button(this);
-        sendButton.setText("Envoyer");
-        sendButton.setEnabled(false);
-        sendButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { send(); }
-        });
-        row.addView(sendButton);
-        stopButton = new Button(this);
-        stopButton.setText("Stop");
-        stopButton.setEnabled(false);
-        stopButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { nativeStop(); }
-        });
-        row.addView(stopButton);
-        resetButton = new Button(this);
-        resetButton.setText("Nouvelle conversation (reset KV)");
-        resetButton.setEnabled(false);
-        resetButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                synchronized (stateLock) {
-                    if (busy || loading || !modelReady) return;
-                }
-                String err = nativeReset();
-                if (err == null) {
-                    chatView.setText("");
-                    setStatus("Nouvelle conversation : KV et historique "
-                            + "anti-repetition vides. " + battery());
-                } else {
-                    setStatus("Reset refuse : " + err);
-                }
-            }
-        });
-        row.addView(resetButton);
-        root.addView(row);
-
-        LinearLayout skillRow = new LinearLayout(this);
-        skillRow.setOrientation(LinearLayout.HORIZONTAL);
-        createSkillButton = new Button(this);
-        createSkillButton.setText("Creer un skill (sujet ci-dessus)");
-        createSkillButton.setEnabled(false);
-        createSkillButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { createSkill(); }
-        });
-        skillRow.addView(createSkillButton);
-        saveSkillButton = new Button(this);
-        saveSkillButton.setText("Enregistrer le skill");
-        saveSkillButton.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { saveSkillDraft(); }
-        });
-        skillRow.addView(saveSkillButton);
-        root.addView(skillRow);
-
-        draftView = new EditText(this);
-        draftView.setHint("Brouillon de skill editable, enregistre "
-                + "seulement apres votre validation...");
-        draftView.setMinLines(3);
-        draftView.setMaxLines(6);
-        root.addView(draftView);
+        settingsPage.addView(labRow2);
+        ScrollView settingsScroll = new ScrollView(this);
+        settingsScroll.addView(settingsPage);
+        pages.addView(settingsScroll, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
+        showTab(0);
         refreshLibrary();
         prepareModel();
+    }
+
+    private Button tabButton(LinearLayout tabs, String label,
+                             final int index) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showTab(index); }
+        });
+        tabs.addView(b, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        return b;
+    }
+
+    /** Un seul onglet visible ; Chat (0) par defaut. */
+    private void showTab(final int index) {
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                chatPage.setVisibility(index == 0
+                        ? View.VISIBLE : View.GONE);
+                // Les pages Bibliotheque/Reglages sont dans un
+                // ScrollView : on bascule le parent.
+                ((View) libraryPage.getParent()).setVisibility(
+                        index == 1 ? View.VISIBLE : View.GONE);
+                ((View) settingsPage.getParent()).setVisibility(
+                        index == 2 ? View.VISIBLE : View.GONE);
+                chatTabButton.setEnabled(index != 0);
+                libraryTabButton.setEnabled(index != 1);
+                settingsTabButton.setEnabled(index != 2);
+                if (index == 0) scrollToBottom();
+            }
+        });
     }
 
     private File packFile() {
@@ -379,7 +464,13 @@ public class MainActivity extends Activity {
 
     private void setStatus(final String s) {
         runOnUiThread(new Runnable() {
-            @Override public void run() { statusView.setText(s); }
+            @Override public void run() {
+                statusView.setText(s);
+                if (libraryStatusView != null)
+                    libraryStatusView.setText(s);
+                if (settingsStatusView != null)
+                    settingsStatusView.setText(s);
+            }
         });
     }
 
@@ -1082,9 +1173,12 @@ public class MainActivity extends Activity {
     }
 
     private void createSkill() {
-        final String subject = promptView.getText().toString().trim();
+        String subj = skillSubjectView.getText().toString().trim();
+        if (subj.isEmpty())
+            subj = promptView.getText().toString().trim();
+        final String subject = subj;
         if (subject.isEmpty()) {
-            setStatus("Ecrivez d'abord le sujet du skill ci-dessus.");
+            setStatus("Ecrivez d'abord le sujet du skill.");
             return;
         }
         String instruction = "Redige un skill Markdown structure pour : "
@@ -1175,13 +1269,16 @@ public class MainActivity extends Activity {
             busy = true;
             generating = true;
         }
+        showTab(0);
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 promptView.setText("");
-                chatView.append("\nVous : " + display + "\n"
-                        + (sources.isEmpty() ? ""
-                            : "[Sources : " + sources + "]\n")
-                        + "\nAssistant : ");
+                // v2.4 : rien entre la question et la reponse.
+                // Sources/diagnostic replie sous la reponse, a la
+                // fin du tour (ils repoussaient la reponse hors
+                // ecran en v2.3).
+                chatView.append("\nVous : " + display
+                        + "\n\nAssistant : ");
                 scrollToBottom();
             }
         });
@@ -1205,6 +1302,10 @@ public class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override public void run() {
                         chatView.append("\n");
+                        if (!sources.isEmpty())
+                            chatView.append("[diag : "
+                                    + sources.replace("\n", " | ")
+                                    + "]\n");
                         scrollToBottom();
                         if (captureDraft && !draft.trim().isEmpty()) {
                             draftView.setText(draft.trim());
@@ -1229,8 +1330,13 @@ public class MainActivity extends Activity {
                 } else if (result != null) {
                     String[] parts = result.split("\\|");
                     if (parts.length >= 3) {
+                        // Compteur natif : tokens generes de ce
+                        // tour uniquement (generated++ par token
+                        // echantillonne), prompt et historique
+                        // non comptes.
                         setStatus(String.format(Locale.FRANCE,
-                                "%s tokens en %s s = %s tok/s.%s"
+                                "reponse : %s tokens en %s s = %s"
+                                + " tok/s (prompt non compte).%s"
                                 + " Avant : %s Apres : %s",
                                 parts[0], parts[1], parts[2],
                                 loopStop ? " Arret anti-boucle"
