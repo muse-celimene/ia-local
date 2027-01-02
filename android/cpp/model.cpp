@@ -395,61 +395,198 @@ const std::vector<float>& Model::forward(int token) {
     return logits;
 }
 
+bool Sampler::loop_detected() const {
+    const int h = static_cast<int>(history.size());
+    // Periode p : les 3 (ou 4) derniers blocs de p tokens sont-ils
+    // identiques ? Span minimal pour ne pas punir une liste
+    // legitime a structure repetee mais contenu different.
+    for (int period = 1; period <= 24; ++period) {
+        for (int reps = 4; reps >= 3; --reps) {
+            int span = period * reps;
+            if (span < (reps == 4 ? 16 : 24) || h < span) continue;
+            bool same = true;
+            for (int i = 0; i < span - period && same; ++i)
+                same = history[h - span + i] ==
+                       history[h - span + i + period];
+            if (same) return true;
+        }
+    }
+    return false;
+}
+
 int Sampler::sample(const std::vector<float>& logits, int limit) {
     int n = static_cast<int>(logits.size());
     if (limit > 0) n = std::min(n, limit);
     if (n <= 0) throw std::runtime_error("sampling sans logit");
-    if (temperature <= 0.0f) {
-        return static_cast<int>(
-            std::max_element(logits.begin(), logits.begin() + n) -
-            logits.begin());
+
+    // --- Anti-repetition v2.1 : preparation ---
+    // Comptages d'occurrences sur la fenetre recente, dans un
+    // tableau par id remis a zero via la liste des ids touches
+    // (aucune allocation, aucun hash sur 151669 logits).
+    const bool penalize = !history.empty() &&
+        (repetition_penalty != 1.0f || presence_penalty != 0.0f ||
+         frequency_penalty != 0.0f);
+    buf_touched.clear();
+    if (penalize) {
+        if (static_cast<int>(buf_counts.size()) < n)
+            buf_counts.resize(static_cast<size_t>(n), 0);
+        int from = penalty_window > 0
+            ? std::max(0, static_cast<int>(history.size()) -
+                              penalty_window)
+            : 0;
+        for (size_t i = static_cast<size_t>(from);
+             i < history.size(); ++i) {
+            int id = history[i];
+            if (id < 0 || id >= n) continue;
+            if (buf_counts[static_cast<size_t>(id)] == 0)
+                buf_touched.push_back(id);
+            ++buf_counts[static_cast<size_t>(id)];
+        }
     }
-    // Top-k en un passage (v2.0) : insertion dans un petit tableau
-    // trie decroissant, buffers membres prealloues, aucune allocation
-    // par token. Egalites : l'indice le plus petit est conserve
-    // (partial_sort de la v1.2 ne garantissait pas cet ordre).
+    // Completions interdites par le no-repeat-ngram : tout token
+    // qui, ajoute au suffixe courant, recreerait un n-gramme deja
+    // produit dans le tour. Recherche lineaire sur l'historique
+    // (<= quelques centaines de tokens), liste en general vide
+    // ou tres courte.
+    buf_banned.clear();
+    if (no_repeat_ngram >= 2 &&
+        static_cast<int>(history.size()) >= no_repeat_ngram) {
+        const int pre = no_repeat_ngram - 1;
+        const int h = static_cast<int>(history.size());
+        for (int i = 0; i + pre < h; ++i) {
+            bool match = true;
+            for (int j = 0; j < pre; ++j)
+                if (history[i + j] != history[h - pre + j]) {
+                    match = false;
+                    break;
+                }
+            if (!match) continue;
+            int cand = history[i + pre];
+            if (cand == eos_token || cand == bos_token ||
+                cand >= special_start)
+                continue;  // jamais bloquer la fin de tour
+            if (std::find(buf_banned.begin(), buf_banned.end(),
+                          cand) == buf_banned.end())
+                buf_banned.push_back(cand);
+        }
+    }
+    auto exempt = [&](int id) {
+        return id == eos_token || id == bos_token ||
+               id >= special_start;
+    };
+    auto banned = [&](int id) {
+        return !buf_banned.empty() && !exempt(id) &&
+               std::find(buf_banned.begin(), buf_banned.end(), id) !=
+                   buf_banned.end();
+    };
+    // Logit ajuste : -inf si bloque, penalites sinon. Sans
+    // historique ni penalite, identique au logit brut (greedy et
+    // sampling v2.0 inchanges dans ce cas).
+    auto adjusted = [&](int id) -> float {
+        float li = logits[static_cast<size_t>(id)];
+        if (banned(id)) return -1e30f;
+        if (!penalize || exempt(id)) return li;
+        int c = buf_counts[static_cast<size_t>(id)];
+        if (c == 0) return li;
+        if (repetition_penalty != 1.0f)
+            li = li > 0.0f ? li / repetition_penalty
+                           : li * repetition_penalty;
+        float sub = presence_penalty +
+                    frequency_penalty * static_cast<float>(c - 1);
+        if (sub > penalty_cap) sub = penalty_cap;
+        return li - sub;
+    };
+    auto clear_counts = [&]() {
+        for (int id : buf_touched)
+            buf_counts[static_cast<size_t>(id)] = 0;
+        buf_touched.clear();
+    };
+
+    if (temperature <= 0.0f) {
+        // Greedy sur logits ajustes (penalites/blocages compris :
+        // c'est aussi lui qui boucle le plus volontiers).
+        int best = 0;
+        float best_v = adjusted(0);
+        for (int i = 1; i < n; ++i) {
+            float v = adjusted(i);
+            if (v > best_v) { best_v = v; best = i; }
+        }
+        clear_counts();
+        return best;
+    }
+    // Top-k en un passage (v2.0) sur logits ajustes (v2.1) :
+    // insertion dans un petit tableau trie decroissant, buffers
+    // membres prealloues, aucune allocation par token. Egalites :
+    // l'indice le plus petit est conserve.
     // Repli partial_sort prealloue si top_k desactive ou tres grand.
     int keep = 0;
     if (top_k > 0 && top_k <= 256) {
         int target = std::min(top_k, n);
-        if (static_cast<int>(buf_idx.size()) < target)
+        if (static_cast<int>(buf_idx.size()) < target) {
             buf_idx.resize(static_cast<size_t>(target));
+            buf_adj.resize(static_cast<size_t>(target));
+        }
         for (int i = 0; i < n; ++i) {
-            float li = logits[static_cast<size_t>(i)];
+            float li = adjusted(i);
             if (keep < target) {
                 int p = keep++;
-                while (p > 0 && logits[static_cast<size_t>(buf_idx[p - 1])] < li) {
+                while (p > 0 && buf_adj[p - 1] < li) {
                     buf_idx[p] = buf_idx[p - 1];
+                    buf_adj[p] = buf_adj[p - 1];
                     --p;
                 }
                 buf_idx[p] = i;
-            } else if (li > logits[static_cast<size_t>(buf_idx[keep - 1])]) {
+                buf_adj[p] = li;
+            } else if (li > buf_adj[keep - 1]) {
                 int p = keep - 1;
-                while (p > 0 && logits[static_cast<size_t>(buf_idx[p - 1])] < li) {
+                while (p > 0 && buf_adj[p - 1] < li) {
                     buf_idx[p] = buf_idx[p - 1];
+                    buf_adj[p] = buf_adj[p - 1];
                     --p;
                 }
                 buf_idx[p] = i;
+                buf_adj[p] = li;
             }
         }
     } else {
-        if (static_cast<int>(buf_idx.size()) < n)
+        if (static_cast<int>(buf_idx.size()) < n) {
             buf_idx.resize(static_cast<size_t>(n));
-        std::iota(buf_idx.begin(), buf_idx.begin() + n, 0);
+            buf_adj.resize(static_cast<size_t>(n));
+        }
+        for (int i = 0; i < n; ++i) {
+            buf_idx[static_cast<size_t>(i)] = i;
+            buf_adj[static_cast<size_t>(i)] = adjusted(i);
+        }
         keep = top_k > 0 ? std::min(top_k, n) : n;
         std::partial_sort(buf_idx.begin(), buf_idx.begin() + keep,
                           buf_idx.begin() + n, [&](int a, int b) {
-                              return logits[static_cast<size_t>(a)] >
-                                     logits[static_cast<size_t>(b)];
+                              return buf_adj[static_cast<size_t>(a)] >
+                                     buf_adj[static_cast<size_t>(b)];
                           });
+        // Remettre les logits ajustes dans l'ordre des candidats.
+        // (buf_adj etait indexe par id ; on le recompacte via un
+        // second passage sur les keep premiers, en place depuis la
+        // fin pour ne pas ecraser une valeur encore utile : les
+        // ids retenus sont < n et les positions < keep, un id
+        // retenu peut etre < keep, d'ou le tampon probs reutilise
+        // comme zone temporaire float.)
+        if (static_cast<int>(buf_probs.size()) < keep)
+            buf_probs.resize(static_cast<size_t>(keep));
+        for (int i = 0; i < keep; ++i)
+            buf_probs[static_cast<size_t>(i)] =
+                buf_adj[static_cast<size_t>(buf_idx[i])];
+        for (int i = 0; i < keep; ++i)
+            buf_adj[static_cast<size_t>(i)] =
+                static_cast<float>(buf_probs[static_cast<size_t>(i)]);
     }
-    float max_l = logits[static_cast<size_t>(buf_idx[0])];
+    clear_counts();
+    float max_l = buf_adj[0];
     if (static_cast<int>(buf_probs.size()) < keep)
         buf_probs.resize(static_cast<size_t>(keep));
     double sum = 0.0;
     for (int i = 0; i < keep; ++i) {
         buf_probs[static_cast<size_t>(i)] =
-            std::exp((logits[static_cast<size_t>(buf_idx[i])] - max_l) /
+            std::exp((buf_adj[static_cast<size_t>(i)] - max_l) /
                      temperature);
         sum += buf_probs[static_cast<size_t>(i)];
     }

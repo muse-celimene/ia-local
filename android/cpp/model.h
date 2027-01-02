@@ -9,6 +9,10 @@
 // matvec q+k+v et gate+up fusionnes (quantize partage), pointeurs de
 // tenseurs par couche caches au load (plus de hash/snprintf par token),
 // sampler top-k en un passage sur buffers prealloues.
+// v2.1 anti-repetition (boucle observee sur Galaxy le 2027-01-02,
+// 239 tokens a 5,56 tok/s puis motif repete jusqu'a arret manuel) :
+// penalite CTRL/presence-frequence sur fenetre recente, blocage
+// no-repeat-ngram, detection de boucle en secours. Voir Sampler.
 #pragma once
 #include <cstdint>
 #include <random>
@@ -71,10 +75,65 @@ struct Sampler {
     float top_p = 1.0f;
     int top_k = 0;             // 0 = desactive
     std::mt19937 rng{12345};
-    // Buffers prealloues (v2.0) : aucune allocation par token une fois
-    // dimensionnes (avant : idx de 151669 ints + iota + partial_sort).
+
+    // --- Anti-repetition v2.1 ---
+    // Reglages prudents, valides sur hote (pack reel, prompt du
+    // plantage Galaxy) : assez forts pour casser une boucle de
+    // liste, assez doux pour ne pas punir le francais normal
+    // (articles, prepositions, ponctuation reviennent sans cesse).
+    // 1) Penalite type CTRL : tout token deja produit dans la
+    //    fenetre recente voit son logit divise par
+    //    repetition_penalty s'il est positif, multiplie sinon
+    //    (convention CTRL/HF). 1.0 = desactive.
+    float repetition_penalty = 1.08f;
+    // 2) Presence/frequence (convention OpenAI) : soustraction
+    //    presence_penalty si le token est dans la fenetre, plus
+    //    frequency_penalty par occurrence supplementaire, le total
+    //    presence+frequence plafonne a penalty_cap pour ne jamais
+    //    interdire de fait un mot-outil indispensable.
+    float presence_penalty = 0.10f;
+    float frequency_penalty = 0.05f;
+    float penalty_cap = 0.60f;
+    // Fenetre recente (tokens generes du tour courant) pour 1+2.
+    int penalty_window = 128;
+    // 3) No-repeat-ngram : interdire de completer un n-gramme
+    //    deja produit dans le tour. n=4 casse les motifs de liste
+    //    (« a la redaction de textes, ») sans interdire les
+    //    tournures courtes legitimes. 0 = desactive.
+    int no_repeat_ngram = 4;
+    // Tokens jamais penalises ni bloques : EOS/BOS et tokens
+    // speciaux (>= special_start, 151643 pour Qwen/Luth). Le tour
+    // doit toujours pouvoir se terminer proprement.
+    int eos_token = -1;
+    int bos_token = -1;
+    int special_start = 0x7fffffff;
+
+    // Historique du tour courant (tokens generes, hors prompt).
+    std::vector<int> history;
+    // Buffers prealloues (v2.0/v2.1) : aucune allocation par token
+    // une fois dimensionnes.
     std::vector<int> buf_idx;
+    std::vector<float> buf_adj;   // logits ajustes des candidats
     std::vector<double> buf_probs;
+    std::vector<int> buf_counts;  // occurrences fenetre, par id
+    std::vector<int> buf_touched; // ids a remettre a zero
+    std::vector<int> buf_banned;  // completions n-gramme interdites
+
+    // Debut de tour : vide l'historique, memorise les exemptions.
+    void begin_turn(int eos, int bos, int specials_from = 0x7fffffff) {
+        eos_token = eos;
+        bos_token = bos;
+        special_start = specials_from;
+        history.clear();
+    }
+    // Enregistre un token genere (apres sampling, avant forward).
+    void observe(int token) { history.push_back(token); }
+    // Detection de boucle en secours : vrai si la fin de
+    // l'historique est un motif exact repete au moins 3 fois sur
+    // >= 24 tokens, ou 4 fois sur >= 16 tokens (periode 1..24).
+    // Le no-repeat-ngram rend ce cas rare ; c'est le filet si un
+    // motif varie juste assez pour passer entre les mailles.
+    bool loop_detected() const;
     // limit : ne jamais echantillonner au-dela (vocabulaire du
     // tokenizer, 151669 ; le pack a 151936 lignes dont 267 de
     // padding sans token defini). 0 = tout le vecteur.

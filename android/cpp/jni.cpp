@@ -7,6 +7,7 @@
 // et DeleteLocalRef sont licites avec une exception pendante).
 #include <jni.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -150,6 +151,15 @@ Java_re_celimene_ialocal_app_MainActivity_nativeLoad(
         g.sampler.temperature = 0.7f;
         g.sampler.top_p = 0.8f;
         g.sampler.top_k = 20;
+        // Anti-repetition v2.1 (boucle Galaxy du 2027-01-02) :
+        // reglages prudents documentes dans model.h, valides sur
+        // hote avec le pack reel avant publication.
+        g.sampler.repetition_penalty = 1.08f;
+        g.sampler.presence_penalty = 0.10f;
+        g.sampler.frequency_penalty = 0.05f;
+        g.sampler.penalty_cap = 0.60f;
+        g.sampler.penalty_window = 128;
+        g.sampler.no_repeat_ngram = 4;
         g.loaded = true;
         return nullptr;
     } catch (const std::exception& e) {
@@ -178,7 +188,9 @@ Java_re_celimene_ialocal_app_MainActivity_nativeReset(
 }
 
 // Bloquant : appele depuis un thread d'arriere-plan Java.
-// Retourne un bilan "tokens|secondes|tok_s" ou "ERREUR: ...".
+// Retourne un bilan "tokens|secondes|tok_s" ou
+// "tokens|secondes|tok_s|boucle" si l'arret anti-boucle v2.1 a
+// coupe le tour, ou "ERREUR: ...".
 JNIEXPORT jstring JNICALL
 Java_re_celimene_ialocal_app_MainActivity_nativeGenerate(
         JNIEnv* env, jobject thiz, jstring prompt, jint max_tokens) {
@@ -237,6 +249,14 @@ Java_re_celimene_ialocal_app_MainActivity_nativeGenerate(
         int generated = 0;
         int pending = -1;      // token genere pas encore dans le KV
         bool completed = false;  // tour ferme par im_end
+        bool loop_stop = false;  // arret anti-boucle v2.1
+        // Historique anti-repetition du tour : EOS/BOS et tokens
+        // speciaux exemptes (le tour doit toujours pouvoir finir).
+        int specials_from = 0x7fffffff;
+        for (const auto& s : g.tok.specials)
+            specials_from = std::min(specials_from, s.second);
+        g.sampler.begin_turn(g.model.pack.eos, g.model.pack.bos,
+                             specials_from);
         auto t0 = std::chrono::steady_clock::now();
         for (int step = 0; step < max_tokens; ++step) {
             if (g.cancel.load()) break;
@@ -254,6 +274,7 @@ Java_re_celimene_ialocal_app_MainActivity_nativeGenerate(
             std::string piece = decoder.push(next);
             ++generated;
             pending = next;
+            g.sampler.observe(next);
             if (!piece.empty()) {
                 jstring js = make_jstr(env, piece);
                 if (!js) {
@@ -268,6 +289,15 @@ Java_re_celimene_ialocal_app_MainActivity_nativeGenerate(
                     return make_jstr(env, "ERREUR: callback Java");
                 }
             }
+            // Filet anti-boucle v2.1 : motif exact repete malgre
+            // penalites et no-repeat-ngram. Arret propre : le
+            // token courant est deja affiche, le tour est ferme
+            // ci-dessous comme un plafond atteint, et le bilan
+            // porte le marqueur "boucle" pour le statut Java.
+            if (g.sampler.loop_detected()) {
+                loop_stop = true;
+                break;
+            }
             if (step + 1 < max_tokens) {
                 logits = &g.model.forward(next);
                 pending = -1;
@@ -279,8 +309,9 @@ Java_re_celimene_ialocal_app_MainActivity_nativeGenerate(
                 // tour assistant tronque dans le KV.
                 reset_session();
             } else {
-                // Plafond max_tokens atteint : enregistrer le dernier
-                // token puis fermer le tour par im_end.
+                // Plafond max_tokens ou arret anti-boucle :
+                // enregistrer le dernier token puis fermer le tour
+                // par im_end, l'historique ChatML reste coherent.
                 if (pending >= 0) g.model.forward(pending);
                 g.model.forward(g.model.pack.eos);
             }
@@ -296,9 +327,10 @@ Java_re_celimene_ialocal_app_MainActivity_nativeGenerate(
         }
         double secs = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - t0).count();
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "%d|%.2f|%.2f", generated, secs,
-                      secs > 0 ? generated / secs : 0.0);
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "%d|%.2f|%.2f%s", generated,
+                      secs, secs > 0 ? generated / secs : 0.0,
+                      loop_stop ? "|boucle" : "");
         return make_jstr(env, buf);
     } catch (const std::exception& e) {
         reset_session();
