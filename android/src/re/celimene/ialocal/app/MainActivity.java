@@ -29,7 +29,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * ia-local v2.4 UX onglets : chat 100 % local avec Luth-1.7B Q4,
+ * ia-local v2.5 persistance, skills guides, synthese de contexte : chat 100 % local avec Luth-1.7B Q4,
  * memoire locale (bibliotheque SAF, RAG BM25, skills Markdown,
  * creation de skill validee par l'utilisateur), anti-repetition
  * natif, selection auto de skill stricte (SkillSelect),
@@ -85,6 +85,14 @@ public class MainActivity extends Activity {
     // Markdown structure.
     private static final int MAX_TOKENS = Lab.MAX_TOKENS_DEFAULT;
     private static final int SKILL_MAX_TOKENS = 512;
+    // Synthese en session neuve : contexte 2048 tokens. Extrait
+    // borne a 3600 caracteres + instruction (~350) + sortie 384
+    // tokens : marge meme a ~2,5 caracteres/token. L'ancien
+    // extrait de 6000 caracteres dans une session deja pleine
+    // garantissait « contexte plein » sur les longues
+    // conversations.
+    private static final int SYNTH_TAIL_CHARS = 3600;
+    private static final int SYNTH_MAX_TOKENS = 384;
     // Tokenizer versionne par empreinte : un asset mis a jour dans
     // un nouvel APK ne reutilise jamais l'ancien fichier extrait,
     // et tout fichier extrait est verifie taille + SHA-256.
@@ -128,6 +136,18 @@ public class MainActivity extends Activity {
     private Button deleteButton;
     private Button createSkillButton;
     private Button saveSkillButton;
+    private Button testSkillButton;
+    private Button synthesizeButton;
+    private Button saveContextButton;
+    private CheckBox contextCheck;
+    private EditText contextView;
+    private volatile boolean pendingContext = false;
+    // Memoire modele (KV) vide : vrai au demarrage/restauration,
+    // apres reset et apres synthese (session neuve), faux des
+    // qu'une generation normale a rempli le KV.
+    private volatile boolean modelMemoryEmpty = true;
+    private boolean restoredConversation = false;
+    private int currentTab = 0;
     private CheckBox ragCheck;
     private TextView libraryView;
     private EditText draftView;
@@ -181,6 +201,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         library = new Library(getFilesDir());
         loadLabPrefs();
+        loadStatePrefs();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -205,7 +226,7 @@ public class MainActivity extends Activity {
         chatPage = new LinearLayout(this);
         chatPage.setOrientation(LinearLayout.VERTICAL);
         statusView = new TextView(this);
-        statusView.setText("ia-local v2.4 — verification du pack...");
+        statusView.setText("ia-local v2.5 — verification du pack...");
         statusView.setTextSize(13);
         statusView.setSingleLine(true);
         statusView.setEllipsize(
@@ -251,9 +272,17 @@ public class MainActivity extends Activity {
                 }
                 String err = nativeReset();
                 if (err == null) {
+                    modelMemoryEmpty = true;
+                    restoredConversation = false;
                     chatView.setText("");
-                    setStatus("Nouvelle conversation : KV vide. "
-                            + battery());
+                    pendingContext = contextCheck.isChecked()
+                            && hasContext();
+                    saveState();
+                    setStatus("Nouvelle conversation : KV vide."
+                            + (pendingContext
+                                ? " contexte.md sera injecte au"
+                                  + " premier message." : "")
+                            + " " + battery());
                 } else {
                     setStatus("Reset refuse : " + err);
                 }
@@ -296,10 +325,13 @@ public class MainActivity extends Activity {
         ragRow.setOrientation(LinearLayout.HORIZONTAL);
         ragCheck = new CheckBox(this);
         ragCheck.setText("RAG bibliotheque");
-        ragCheck.setChecked(true);
+        ragCheck.setChecked(savedRag);
+        ragCheck.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { saveState(); }
+        });
         ragRow.addView(ragCheck);
         skillModeButton = new Button(this);
-        skillModeButton.setText("Skill : auto");
+        skillModeButton.setText(skillModeLabel());
         skillModeButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { cycleSkillMode(); }
         });
@@ -333,6 +365,53 @@ public class MainActivity extends Activity {
         draftView.setMinLines(3);
         draftView.setMaxLines(8);
         libraryPage.addView(draftView);
+        testSkillButton = new Button(this);
+        testSkillButton.setText("Tester le skill cree");
+        testSkillButton.setEnabled(false);
+        testSkillButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { testSkillDraft(); }
+        });
+        libraryPage.addView(testSkillButton);
+        TextView ctxTitle = new TextView(this);
+        ctxTitle.setText("Synthese de contexte (contexte.md)");
+        ctxTitle.setTextSize(15);
+        libraryPage.addView(ctxTitle);
+        contextCheck = new CheckBox(this);
+        contextCheck.setText("Injecter contexte.md en nouvelle"
+                + " conversation");
+        contextCheck.setChecked(savedContextInject);
+        contextCheck.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                // Cocher avec un KV vide arme l'injection au
+                // prochain message ; decocher la desarme.
+                pendingContext = contextCheck.isChecked()
+                        && modelMemoryEmpty && hasContext();
+                saveState();
+            }
+        });
+        libraryPage.addView(contextCheck);
+        LinearLayout ctxRow = new LinearLayout(this);
+        ctxRow.setOrientation(LinearLayout.HORIZONTAL);
+        synthesizeButton = new Button(this);
+        synthesizeButton.setText("Synthetiser le contexte");
+        synthesizeButton.setEnabled(false);
+        synthesizeButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { synthesizeContext(); }
+        });
+        ctxRow.addView(synthesizeButton);
+        saveContextButton = new Button(this);
+        saveContextButton.setText("Enregistrer contexte.md");
+        saveContextButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { saveContext(); }
+        });
+        ctxRow.addView(saveContextButton);
+        libraryPage.addView(ctxRow);
+        contextView = new EditText(this);
+        contextView.setHint("Synthese editable avant enregistrement"
+                + " comme contexte.md...");
+        contextView.setMinLines(3);
+        contextView.setMaxLines(8);
+        libraryPage.addView(contextView);
         ScrollView libraryScroll = new ScrollView(this);
         libraryScroll.addView(libraryPage);
         pages.addView(libraryScroll, new LinearLayout.LayoutParams(
@@ -343,7 +422,7 @@ public class MainActivity extends Activity {
         settingsPage = new LinearLayout(this);
         settingsPage.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("ia-local v2.4 — Luth-1.7B, memoire locale");
+        title.setText("ia-local v2.5 — Luth-1.7B, memoire locale");
         title.setTextSize(18);
         settingsPage.addView(title);
         settingsStatusView = new TextView(this);
@@ -408,7 +487,8 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT));
 
         setContentView(root);
-        showTab(0);
+        restoreState();
+        showTab(currentTab);
         refreshLibrary();
         prepareModel();
     }
@@ -427,6 +507,7 @@ public class MainActivity extends Activity {
 
     /** Un seul onglet visible ; Chat (0) par defaut. */
     private void showTab(final int index) {
+        currentTab = index;
         runOnUiThread(new Runnable() {
             @Override public void run() {
                 chatPage.setVisibility(index == 0
@@ -499,6 +580,12 @@ public class MainActivity extends Activity {
                 skillModeButton.setEnabled(idle);
                 createSkillButton.setEnabled(idle && modelReady);
                 saveSkillButton.setEnabled(idle);
+                if (testSkillButton != null)
+                    testSkillButton.setEnabled(idle && modelReady);
+                if (synthesizeButton != null)
+                    synthesizeButton.setEnabled(idle && modelReady);
+                if (saveContextButton != null)
+                    saveContextButton.setEnabled(idle);
                 if (applyLabButton != null)
                     applyLabButton.setEnabled(idle);
                 if (resetLabButton != null)
@@ -598,7 +685,7 @@ public class MainActivity extends Activity {
                     }
                     modelReady = true;
                     setStatus("Modele pret (Luth-1.7B Q4, 2 threads). "
-                            + battery());
+                            + restoredNote() + battery());
                 } catch (final Exception e) {
                     modelReady = false;
                     setStatus("Erreur preparation : " + e.getMessage());
@@ -1029,10 +1116,9 @@ public class MainActivity extends Activity {
         else if (skillMode >= 0 && skillMode + 1 < skills.size())
             skillMode++;
         else skillMode = -2;
-        String label = skillMode == -2 ? "Skill : auto"
-                : skillMode == -1 ? "Skill : aucun"
-                : "Skill : " + skills.get(skillMode);
+        String label = skillModeLabel();
         skillModeButton.setText(label);
+        saveState();
         setStatus(label);
     }
 
@@ -1163,6 +1249,31 @@ public class MainActivity extends Activity {
                         + "source :\n").append(ragText);
             }
         }
+        if (pendingContext) {
+            pendingContext = false;
+            persistPendingContext();
+            try {
+                String ctx = truncate(library.read(false,
+                        "contexte.md"), 3000);
+                if (!ctx.trim().isEmpty()) {
+                    sb.insert(0, "[Contexte synthetise des"
+                            + " conversations precedentes]\n"
+                            + ctx + "\n\n");
+                    sources.append(sources.length() > 0
+                            ? ", contexte.md" : "contexte.md");
+                } else {
+                    sources.append(sources.length() > 0
+                            ? ", contexte.md vide (rien injecte)"
+                            : "contexte.md vide (rien injecte)");
+                }
+            } catch (Exception e) {
+                sources.append(sources.length() > 0
+                        ? ", contexte.md introuvable"
+                          + " (rien injecte)"
+                        : "contexte.md introuvable"
+                          + " (rien injecte)");
+            }
+        }
         sb.append("Question : ").append(query);
         String prompt = sb.toString();
         String diag = Lab.diagnostic(
@@ -1181,20 +1292,198 @@ public class MainActivity extends Activity {
             setStatus("Ecrivez d'abord le sujet du skill.");
             return;
         }
-        String instruction = "Redige un skill Markdown structure pour : "
-                + subject + "\nFormat exact :\n# Nom du skill\n"
-                + "## Description\nUne phrase : resultat et quand "
-                + "l'utiliser.\n## Methode\nEtapes numerotees, "
-                + "concretes.\n## Garde-fous\nLimites et erreurs a "
-                + "eviter.\nReponds uniquement avec le Markdown du "
-                + "skill, en francais, sans preambule.";
-        generate("Creer un skill : " + subject, instruction, true);
+        // Gabarit impose v2.5 : titre, declencheur, methode,
+        // exemple, garde-fous. La validation avant sauvegarde
+        // exige ces sections (validateSkillDraft).
+        String instruction = "Redige un skill Markdown pour : "
+                + subject + "\nFormat exact, sections dans cet"
+                + " ordre, aucune autre section :\n"
+                + "# Nom court du skill\n"
+                + "## Declencheur\nQuand appliquer ce skill,"
+                + " en une phrase, et quand ne pas l'appliquer.\n"
+                + "## Methode\nEtapes numerotees, concretes,"
+                + " courtes.\n"
+                + "## Exemple\nUn exemple complet et correct"
+                + " d'application.\n"
+                + "## Garde-fous\nLimites et erreurs a eviter.\n"
+                + "Reponds uniquement avec le Markdown du skill,"
+                + " en francais, sans preambule ni conclusion.";
+        generate("Creer un skill : " + subject, instruction, 1);
+    }
+
+    /** Validation gabarit : sections requises + longueur. */
+    static String validateSkillDraft(String draft) {
+        if (draft == null || draft.trim().length() < 200)
+            return "brouillon trop court (200 caracteres min)";
+        if (draft.length() > 6000)
+            return "brouillon trop long (6000 caracteres max)";
+        String low = java.text.Normalizer.normalize(
+                draft.toLowerCase(Locale.FRANCE),
+                java.text.Normalizer.Form.NFD)
+                .replaceAll("\\p{M}+", "");
+        // Titre strict : premiere ligne non vide « # Nom »,
+        // jamais « ## Section » (l'ancien contains("# ")
+        // acceptait les sections comme titre).
+        String first = "";
+        for (String line : draft.split("\n")) {
+            if (!line.trim().isEmpty()) {
+                first = line.trim();
+                break;
+            }
+        }
+        if (!first.matches("#\\s+\\S.*")
+                || first.startsWith("##"))
+            return "titre manquant (# Nom du skill en premiere"
+                    + " ligne)";
+        String[] sections = { "## declencheur", "## methode",
+                "## exemple", "## garde-fous" };
+        int pos = -1;
+        for (String sec : sections) {
+            int i = low.indexOf(sec);
+            if (i < 0) return "section manquante : " + sec;
+            if (i < pos) return "sections dans le desordre : "
+                    + sec;
+            pos = i;
+        }
+        return null;
+    }
+
+    private void testSkillDraft() {
+        final String draft = draftView.getText().toString().trim();
+        String err = validateSkillDraft(draft);
+        if (err != null) {
+            setStatus("Skill non testable : " + err + ".");
+            return;
+        }
+        String subj = skillSubjectView.getText().toString().trim();
+        String demande = subj.isEmpty()
+                ? "Applique ce skill a un cas typique de son"
+                  + " declencheur et montre le resultat."
+                : "Applique ce skill : " + subj;
+        String prompt = "[Skill a tester]\n" + draft
+                + "\n\nDemande : " + demande;
+        generate("Tester le skill cree", prompt, 0);
+    }
+
+    private boolean hasContext() {
+        return library.list(false).contains("contexte.md");
+    }
+
+    /**
+     * Extrait a synthetiser : lignes de diagnostic et notes de
+     * restauration retirees, queue bornee a SYNTH_TAIL_CHARS
+     * caracteres (budget contexte 2048 avec instruction et
+     * sortie 384 tokens), debut tronque signale.
+     */
+    static String synthesisExcerpt(String chat) {
+        StringBuilder clean = new StringBuilder();
+        for (String line : chat.split("\n")) {
+            String t = line.trim();
+            if (t.startsWith("[diag :")
+                    || t.startsWith("[Conversation restauree")
+                    || t.startsWith("[Generation interrompue"))
+                continue;
+            clean.append(line).append("\n");
+        }
+        String text = clean.toString().trim();
+        if (text.length() <= SYNTH_TAIL_CHARS) return text;
+        String tail = text.substring(
+                text.length() - SYNTH_TAIL_CHARS);
+        int nl = tail.indexOf('\n');
+        if (nl >= 0 && nl < 300) tail = tail.substring(nl + 1);
+        return "[... debut de conversation tronque ...]\n" + tail;
+    }
+
+    private void synthesizeContext() {
+        // Capture du texte AVANT tout reset : la conversation
+        // affichee est conservee, seul le KV modele repart a
+        // zero. Synthetiser dans la session pleine garantissait
+        // « contexte plein » sur les longues conversations.
+        final String chat = chatView.getText().toString().trim();
+        if (chat.length() < 80) {
+            setStatus("Conversation trop courte a synthetiser.");
+            return;
+        }
+        synchronized (stateLock) {
+            if (busy || loading || !modelReady) return;
+        }
+        String excerpt = synthesisExcerpt(chat);
+        String err = nativeReset();
+        if (err != null) {
+            setStatus("Synthese refusee, reset KV impossible : "
+                    + err);
+            return;
+        }
+        modelMemoryEmpty = true;
+        pendingContext = false;
+        persistPendingContext();
+        String instruction = "Synthetise le contexte utile de"
+                + " cette conversation pour le reutiliser plus"
+                + " tard. Format exact :\n# Contexte\n"
+                + "## Faits\n- ...\n## Decisions\n- ...\n"
+                + "## Preferences\n- ...\n## En cours\n- ...\n"
+                + "Uniquement ce qui est dit dans la conversation,"
+                + " rien d'invente, puces courtes, en francais."
+                + "\n\nConversation :\n" + excerpt;
+        generate("Synthetiser le contexte (session neuve : KV"
+                + " reinitialise, conversation affichee"
+                + " conservee)", instruction, 2,
+                "synthese session neuve, extrait "
+                        + excerpt.length() + " caracteres",
+                SYNTH_MAX_TOKENS);
+    }
+
+    private void saveContext() {
+        final String text = contextView.getText().toString().trim();
+        if (text.isEmpty()) {
+            setStatus("Aucune synthese a enregistrer.");
+            return;
+        }
+        synchronized (stateLock) {
+            if (busy || loading) return;
+            busy = true;
+        }
+        setBusyUi(true);
+        new Thread(new Runnable() {
+            @Override public void run() {
+                String msg;
+                try {
+                    library.saveOverwrite(false, "contexte.md",
+                            text);
+                    if (modelMemoryEmpty
+                            && contextCheck.isChecked()) {
+                        // KV vide (apres synthese/reset) : le
+                        // nouveau contexte part au prochain
+                        // message, sans nouvelle conversation.
+                        pendingContext = true;
+                        persistPendingContext();
+                        msg = "contexte.md enregistre : il sera"
+                                + " injecte au prochain message"
+                                + " (memoire modele vide).";
+                    } else {
+                        msg = "contexte.md enregistre"
+                                + " (reutilisable, injection en"
+                                + " nouvelle conversation si"
+                                + " l'interrupteur est actif).";
+                    }
+                } catch (Exception e) {
+                    msg = "Enregistrement refuse : "
+                            + e.getMessage();
+                }
+                synchronized (stateLock) { busy = false; }
+                setBusyUi(false);
+                refreshLibrary();
+                setStatus(msg);
+            }
+        }).start();
     }
 
     private void saveSkillDraft() {
         final String draft = draftView.getText().toString().trim();
-        if (draft.isEmpty()) {
-            setStatus("Aucun brouillon a enregistrer.");
+        String verr = validateSkillDraft(draft);
+        if (verr != null) {
+            setStatus("Skill refuse : " + verr
+                    + ". Corrigez le brouillon puis reessayez.");
             return;
         }
         synchronized (stateLock) {
@@ -1248,7 +1537,7 @@ public class MainActivity extends Activity {
                         cmd.any() ? cmd : null);
                 synchronized (stateLock) { busy = false; }
                 String src = built[1];
-                generate(prompt, built[0], false,
+                generate(prompt, built[0], 0,
                         (src.isEmpty() ? "" : src + "\n")
                                 + built[2]);
             }
@@ -1256,14 +1545,23 @@ public class MainActivity extends Activity {
     }
 
     private void generate(String display, String nativePrompt,
-                          boolean captureDraft) {
-        generate(display, nativePrompt, captureDraft, "");
+                          int captureKind) {
+        generate(display, nativePrompt, captureKind, "", 0);
     }
 
+    private void generate(String display, String nativePrompt,
+                          int captureKind, String sources) {
+        generate(display, nativePrompt, captureKind, sources, 0);
+    }
+
+    // captureKind : 0 = chat, 1 = brouillon skill,
+    // 2 = synthese de contexte.
     private void generate(final String display,
                           final String nativePrompt,
-                          final boolean captureDraft,
-                          final String sources) {
+                          final int captureKind,
+                          final String sources,
+                          final int maxTokensOverride) {
+        final boolean captureDraft = captureKind != 0;
         synchronized (stateLock) {
             if (busy || loading || !modelReady) return;
             busy = true;
@@ -1287,14 +1585,35 @@ public class MainActivity extends Activity {
         setStatus("Generation... " + before);
         synchronized (capture) { capture.setLength(0); }
         capturing = captureDraft;
+        getSharedPreferences("etat", MODE_PRIVATE).edit()
+                .putBoolean("generation_en_cours", true).apply();
+        runOnUiThread(new Runnable() {
+            @Override public void run() { saveState(); }
+        });
         new Thread(new Runnable() {
             @Override public void run() {
+                if (captureKind != 2) modelMemoryEmpty = false;
                 String result = nativeGenerate(nativePrompt,
-                        captureDraft
-                                ? Math.max(SKILL_MAX_TOKENS,
-                                        labMaxTokens)
-                                : labMaxTokens);
+                        maxTokensOverride > 0
+                                ? maxTokensOverride
+                                : captureDraft
+                                        ? Math.max(
+                                                SKILL_MAX_TOKENS,
+                                                labMaxTokens)
+                                        : labMaxTokens);
                 capturing = false;
+                // Synthese : session neuve aussi a la sortie, le
+                // KV ne garde ni l'instruction ni l'extrait.
+                String synthResetErr = null;
+                if (captureKind == 2) {
+                    synthResetErr = nativeReset();
+                    modelMemoryEmpty = true;
+                    pendingContext = false;
+                    persistPendingContext();
+                }
+                getSharedPreferences("etat", MODE_PRIVATE).edit()
+                        .putBoolean("generation_en_cours", false)
+                        .apply();
                 synchronized (stateLock) { busy = false; generating = false; }
                 setBusyUi(false);
                 final String draft;
@@ -1307,18 +1626,57 @@ public class MainActivity extends Activity {
                                     + sources.replace("\n", " | ")
                                     + "]\n");
                         scrollToBottom();
-                        if (captureDraft && !draft.trim().isEmpty()) {
+                        if (captureKind == 1
+                                && !draft.trim().isEmpty()) {
                             draftView.setText(draft.trim());
+                            String verr = validateSkillDraft(
+                                    draft.trim());
+                            setStatus(verr == null
+                                    ? "Brouillon valide : testez-le"
+                                      + " ou enregistrez-le."
+                                    : "Brouillon a corriger : "
+                                      + verr + ".");
                         }
+                        if (captureKind == 2
+                                && !draft.trim().isEmpty()) {
+                            contextView.setText(draft.trim());
+                        }
+                        saveState();
                     }
                 });
                 // Bilan natif : tokens|secondes|tok_s, plus
                 // "|boucle" si l'arret anti-boucle v2.1 a coupe.
                 boolean loopStop = result != null
                         && result.endsWith("|boucle");
+                if (captureKind == 2) {
+                    if (result != null
+                            && result.startsWith("ERREUR")) {
+                        setStatus("Synthese echouee : " + result
+                                + " KV reinitialise, conversation"
+                                + " affichee conservee. "
+                                + battery());
+                    } else {
+                        setStatus("Synthese prete : relisez dans"
+                                + " Bibliotheque, corrigez, puis"
+                                + " Enregistrer contexte.md (injecte"
+                                + " au prochain message, memoire"
+                                + " modele vide)."
+                                + (synthResetErr != null
+                                        ? " Reset KV refuse : "
+                                          + synthResetErr + "."
+                                        : "")
+                                + " " + battery());
+                    }
+                    return;
+                }
                 if (captureDraft) {
-                    setStatus("Brouillon de skill pret : relisez, "
-                            + "corrigez, puis Enregistrer le skill."
+                    String verr = validateSkillDraft(draft.trim());
+                    setStatus((verr == null
+                            ? "Brouillon de skill valide : testez-le"
+                              + " ou enregistrez-le. "
+                            : "Brouillon a corriger : " + verr
+                              + ". ") + "Relisez, corrigez, puis"
+                            + " Enregistrer le skill."
                             + (loopStop
                                 ? " (Arret anti-boucle : brouillon"
                                   + " peut-etre tronque.)" : "")
@@ -1349,6 +1707,179 @@ public class MainActivity extends Activity {
                 }
             }
         }).start();
+    }
+
+    // ---- Persistance v2.5 ----
+    // Conversation affichee, brouillons, onglet, RAG, mode
+    // skill, injection contexte : SharedPreferences, sauvegarde
+    // onPause et a chaque fin de tour, restauration onCreate.
+    // Le pack interne est recharge automatiquement
+    // (prepareModel). Generation : le thread natif continue
+    // quand l'app est reduite tant qu'Android ne tue pas le
+    // processus (aucun service, aucune permission) ; si le
+    // processus est tue, l'etat restaure le signale.
+    private boolean savedRag = true;
+    private boolean savedContextInject = true;
+    private String savedChat = "";
+    private String savedPrompt = "";
+    private String savedSkillSubject = "";
+    private String savedDraft = "";
+    private String savedContextDraft = "";
+    private boolean savedInterrupted = false;
+
+    private void loadStatePrefs() {
+        SharedPreferences p = getSharedPreferences("etat",
+                MODE_PRIVATE);
+        savedChat = p.getString("chat", "");
+        savedPrompt = p.getString("prompt", "");
+        savedSkillSubject = p.getString("skill_subject", "");
+        savedDraft = p.getString("draft", "");
+        savedContextDraft = p.getString("context_draft", "");
+        savedRag = p.getBoolean("rag", true);
+        savedContextInject = p.getBoolean("context_inject", true);
+        currentTab = Math.max(0, Math.min(2,
+                p.getInt("tab", 0)));
+        skillMode = p.getInt("skill_mode", -2);
+        pendingContext = p.getBoolean("pending_context", false);
+        savedInterrupted = p.getBoolean(
+                "generation_en_cours", false);
+        if (savedInterrupted)
+            p.edit().putBoolean("generation_en_cours", false)
+                    .apply();
+    }
+
+    /** Note affichee quand une conversation est restauree
+     *  sans KV modele : reinjection contexte.md ou avertissement
+     *  explicite. Evite les doublons si l'app est tuee puis
+     *  relancee sans nouveau tour. */
+    static boolean needsRestoreNote(String chat) {
+        int i = chat.lastIndexOf("[Conversation restauree");
+        if (i < 0) return true;
+        return chat.indexOf("\nVous :", i) >= 0;
+    }
+
+    private String restoredNote() {
+        if (!restoredConversation) return "";
+        if (pendingContext)
+            return "Conversation restauree, memoire modele"
+                    + " vide : contexte.md sera reinjecte au"
+                    + " premier message. ";
+        return "Conversation restauree, memoire modele vide :"
+                + " le modele ne se souvient pas des echanges"
+                + " affiches (aucun contexte.md injecte). ";
+    }
+
+    private void restoreState() {
+        restoredConversation = !savedChat.trim().isEmpty();
+        modelMemoryEmpty = true;
+        if (restoredConversation) {
+            // Le KV n'est jamais restaure : soit contexte.md
+            // repart au premier message, soit l'utilisateur est
+            // averti explicitement dans la conversation.
+            boolean ctx = hasContext();
+            if (ctx && contextCheck.isChecked()) {
+                pendingContext = true;
+            } else if (pendingContext && !ctx) {
+                pendingContext = false;
+            }
+            StringBuilder sb = new StringBuilder(savedChat);
+            if (savedInterrupted)
+                sb.append("\n[Generation interrompue : Android"
+                        + " a tue le processus pendant"
+                        + " l'arriere-plan. Relancez la demande.]\n");
+            if (needsRestoreNote(sb.toString())) {
+                if (pendingContext) {
+                    sb.append("\n[Conversation restauree :"
+                            + " memoire modele vide (KV non"
+                            + " restaure), contexte.md sera"
+                            + " reinjecte au premier message.]\n");
+                } else if (ctx) {
+                    sb.append("\n[Conversation restauree :"
+                            + " memoire modele vide (KV non"
+                            + " restaure), contexte.md existe mais"
+                            + " son injection est desactivee : le"
+                            + " modele ne se souvient pas des"
+                            + " echanges ci-dessus.]\n");
+                } else {
+                    sb.append("\n[Conversation restauree :"
+                            + " memoire modele vide (KV non"
+                            + " restaure), aucun contexte.md a"
+                            + " reinjecter : le modele ne se"
+                            + " souvient pas des echanges"
+                            + " ci-dessus. Synthetisez le contexte"
+                            + " ou recommencez une conversation.]\n");
+                }
+            }
+            chatView.setText(sb.toString());
+        } else if (pendingContext && !hasContext()) {
+            pendingContext = false;
+        }
+        promptView.setText(savedPrompt);
+        skillSubjectView.setText(savedSkillSubject);
+        draftView.setText(savedDraft);
+        contextView.setText(savedContextDraft);
+        if (contextView.getText().toString().trim().isEmpty()
+                && hasContext()) {
+            try {
+                contextView.setText(library.read(false,
+                        "contexte.md"));
+            } catch (Exception ignored) { }
+        }
+        // Mode skill manuel restaure seulement s'il existe
+        // encore, sinon retour auto.
+        if (skillMode >= library.list(true).size())
+            skillMode = -2;
+        skillModeButton.setText(skillModeLabel());
+        saveState();
+        scrollToBottom();
+    }
+
+    private void persistPendingContext() {
+        getSharedPreferences("etat", MODE_PRIVATE).edit()
+                .putBoolean("pending_context", pendingContext)
+                .apply();
+    }
+
+    private String skillModeLabel() {
+        if (skillMode == -2) return "Skill : auto";
+        if (skillMode == -1) return "Skill : aucun";
+        java.util.List<String> skills = library.list(true);
+        return skillMode >= 0 && skillMode < skills.size()
+                ? "Skill : " + skills.get(skillMode)
+                : "Skill : auto";
+    }
+
+    private void saveState() {
+        if (chatView == null) return;
+        String chat = chatView.getText().toString();
+        if (chat.length() > 200000)
+            chat = chat.substring(chat.length() - 200000);
+        getSharedPreferences("etat", MODE_PRIVATE).edit()
+                .putString("chat", chat)
+                .putString("prompt",
+                        promptView.getText().toString())
+                .putString("skill_subject",
+                        skillSubjectView.getText().toString())
+                .putString("draft",
+                        draftView.getText().toString())
+                .putString("context_draft",
+                        contextView.getText().toString())
+                .putBoolean("rag", ragCheck.isChecked())
+                .putBoolean("context_inject",
+                        contextCheck.isChecked())
+                .putBoolean("pending_context", pendingContext)
+                .putInt("tab", currentTab)
+                .putInt("skill_mode", skillMode)
+                .apply();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        // Reduire l'app ne perd rien : etat sauvegarde ici, et
+        // la generation en cours continue sur son thread.
+        saveState();
+        saveLabPrefs();
     }
 
     // ---- Reglages labo v2.3 ----
@@ -1418,6 +1949,7 @@ public class MainActivity extends Activity {
         synchronized (stateLock) {
             if (busy || loading) return;
         }
+        String prevSystem = labSystem;
         labSystem = Lab.cleanSystem(
                 systemView.getText().toString());
         labTemp = Lab.clamp(Lab.parseFloat(
@@ -1444,6 +1976,14 @@ public class MainActivity extends Activity {
             if (err != null) {
                 setStatus("Reglages refuses : " + err);
                 return;
+            }
+            if (!prevSystem.equals(labSystem)) {
+                // Le natif a vide le KV : contexte.md peut
+                // repartir au prochain message.
+                modelMemoryEmpty = true;
+                pendingContext = contextCheck.isChecked()
+                        && hasContext();
+                persistPendingContext();
             }
         }
         setStatus(String.format(Locale.FRANCE,

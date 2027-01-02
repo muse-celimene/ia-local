@@ -151,6 +151,31 @@ public final class Library {
         return dest.getName();
     }
 
+    /** Sauvegarde en ecrasant le fichier du meme nom (contexte.md). */
+    public String saveOverwrite(boolean skill, String displayName,
+                                String text) throws Exception {
+        if (text == null || text.trim().isEmpty())
+            throw new Exception("contenu vide, rien a enregistrer");
+        byte[] bytes = text.getBytes(UTF8);
+        if (bytes.length > MAX_FILE_BYTES)
+            throw new Exception("plus de 512 Ko, rejete");
+        String name = sanitizeName(displayName);
+        File dest = new File(dir(skill), name);
+        long replaced = dest.isFile() ? dest.length() : 0;
+        if (totalBytes() - replaced + bytes.length
+                > MAX_TOTAL_BYTES)
+            throw new Exception("bibliotheque pleine (20 Mo max)");
+        File tmp = new File(dir(skill), name + ".tmp");
+        FileOutputStream out = new FileOutputStream(tmp);
+        try { out.write(bytes); } finally { out.close(); }
+        if (dest.exists()) dest.delete();
+        if (!tmp.renameTo(dest)) {
+            tmp.delete();
+            throw new Exception("ecriture impossible");
+        }
+        return name;
+    }
+
     public String read(boolean skill, String name) throws Exception {
         File f = new File(dir(skill), sanitizeName(name));
         if (!f.isFile()) throw new Exception("introuvable : " + name);
