@@ -1,4 +1,4 @@
-# ia-local v2.0 — app Android, mémoire locale
+# ia-local v2.1 — app Android, mémoire locale, anti-répétition
 
 Chat 100 % local avec Luth-1.7B-Instruct quantifié Q4 g32, moteur
 maison C++ (kernel SDOT NEON x4 lignes, 2 threads gros cœurs,
@@ -58,12 +58,12 @@ elle-même.
 - `assets/tokenizer.bin` : tables BPE Qwen.
 - `.github/workflows/build-v1.yml` : à placer à la racine du dépôt
   (`.github/workflows/`), le projet vivant dans `android/`.
-  Concurrency cancel-in-progress, caches NDK/Gradle, release `v2.0`
+  Concurrency cancel-in-progress, caches NDK/Gradle, release `v2.1`
   avec l'APK uniquement.
 
 `applicationId` : `re.celimene.ialocal.app`, distinct du benchmark
 (`re.celimene.ialocal`) pour éviter tout conflit de signature.
-versionCode 4, versionName 2.0, compile/target 34, min 26,
+versionCode 5, versionName 2.1, compile/target 34, min 26,
 arm64-v8a uniquement, AGP 8.5.2, NDK 26.1.10909125, CMake 3.22.1.
 
 ## Durcissement moteur (remarques vérificateur)
@@ -82,6 +82,17 @@ arm64-v8a uniquement, AGP 8.5.2, NDK 26.1.10909125, CMake 3.22.1.
   `parallel_for`/`nativeGenerate`, worker sur le suivant).
 - Sampling masqué au vocabulaire du tokenizer (151669, les 267
   lignes de padding du pack ne sont jamais échantillonnées).
+- Anti-répétition v2.1 (boucle observée sur Galaxy le 2027-01-02 :
+  239 tokens à 5,56 tok/s puis motif « à la rédaction de
+  textes, » répété jusqu'à arrêt manuel) : pénalité type CTRL
+  1,08 + présence 0,10 + fréquence 0,05/occurrence (plafond 0,60)
+  sur les 128 derniers tokens générés du tour, blocage
+  no-repeat-4gram sur tout le tour, EOS/BOS/tokens spéciaux
+  exemptés, détection de boucle en secours (motif exact répété
+  3× sur ≥ 24 tokens ou 4× sur ≥ 16) avec arrêt propre du tour
+  et statut explicite « Arret anti-boucle ». Plafond de
+  génération 512 → 384 tokens (création de skill : 512 conservé).
+  Sampling inchangé : température 0,7, top_p 0,8, top_k 20.
 - JNI : exceptions Java pendantes vérifiées/effacées avant tout
   appel suivant ; tour fermé par `im_end` dans le KV après EOS
   (et au plafond de tokens), session réinitialisée si annulation
@@ -101,6 +112,14 @@ arm64-v8a uniquement, AGP 8.5.2, NDK 26.1.10909125, CMake 3.22.1.
 
 - Moteur hôte recompilé sans warning, génération réelle sur le pack
   Luth (prompt français, réponse cohérente).
+- Anti-répétition v2.1 validé sur hôte (pack réel) : le prompt du
+  plantage bouclait avant (seed 1, 300 tokens, 153/297 4-grammes
+  répétés), il se termine proprement après (81 tokens, 0 répété) ;
+  deux générations longues de 384 tokens (Réunion, conseils
+  batterie) sans aucun 4-gramme répété, français préservé ;
+  greedy anti-répétition désactivé bit-identique à la v2.0 ;
+  tests unitaires sampler (blocage 4-gramme, exemption EOS,
+  pénalité, détection de boucle, non-boucle de liste) OK.
 - Tests tokenizer rejoués : 23/23 vecteurs conformes.
 - `jni.cpp` + moteur : syntaxe vérifiée avec stub JNI.
 - Workflow YAML parsé.
