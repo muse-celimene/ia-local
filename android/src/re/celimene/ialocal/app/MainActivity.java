@@ -1055,21 +1055,21 @@ public class MainActivity extends Activity {
             List<Bm25.Hit> hits;
             synchronized (bm25) { hits = bm25.search(query, RAG_TOP); }
             int budget = RAG_BUDGET_CHARS;
-            StringBuilder rag = new StringBuilder();
+            StringBuilder ragText = new StringBuilder();
             for (Bm25.Hit h : hits) {
                 if (budget <= 0) break;
                 ragHits++;
                 String piece = truncate(h.chunk.text, budget);
-                rag.append("[Source : ").append(h.chunk.source)
+                ragText.append("[Source : ").append(h.chunk.source)
                    .append("]\n").append(piece).append("\n\n");
                 budget -= piece.length();
                 if (sources.length() > 0) sources.append(", ");
                 sources.append(h.chunk.source);
             }
-            if (rag.length() > 0) {
+            if (ragText.length() > 0) {
                 sb.append("Extraits de la bibliotheque locale, "
                         + "utilise-les si pertinents et cite la "
-                        + "source :\n").append(rag);
+                        + "source :\n").append(ragText);
             }
         }
         sb.append("Question : ").append(query);
