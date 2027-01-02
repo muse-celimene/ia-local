@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.BatteryManager;
@@ -28,11 +29,14 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * ia-local v2.2 : chat 100 % local avec Luth-1.7B Q4,
+ * ia-local v2.3 labo : chat 100 % local avec Luth-1.7B Q4,
  * memoire locale (bibliotheque SAF, RAG BM25, skills Markdown,
  * creation de skill validee par l'utilisateur), anti-repetition
- * natif (penalites, no-repeat-4gram, arret anti-boucle),
- * selection auto de skill stricte (SkillSelect).
+ * natif, selection auto de skill stricte (SkillSelect),
+ * reglages labo persistants (prompt systeme, temperature,
+ * top_p/top_k, intensite anti-repetition, max tokens),
+ * commandes explicites « utilise tes skills/documents » et
+ * diagnostic par tour (Lab).
  *
  * Aucune permission : le pack modele (1,08 Go) est choisi par
  * l'utilisateur via le Storage Access Framework
@@ -76,7 +80,7 @@ public class MainActivity extends Activity {
     // 2027-01-02 : 239 tokens de motif repete). La creation de
     // skill garde 512 pour ne pas tronquer un brouillon
     // Markdown structure.
-    private static final int MAX_TOKENS = 384;
+    private static final int MAX_TOKENS = Lab.MAX_TOKENS_DEFAULT;
     private static final int SKILL_MAX_TOKENS = 512;
     // Tokenizer versionne par empreinte : un asset mis a jour dans
     // un nouvel APK ne reutilise jamais l'ancien fichier extrait,
@@ -89,6 +93,12 @@ public class MainActivity extends Activity {
 
     private native String nativeLoad(String packPath, String tokPath);
     private native String nativeGenerate(String prompt, int maxTokens);
+    // Reglages labo v2.3 : null si OK. Un changement de prompt
+    // systeme reinitialise le KV natif (l'ancien systeme y est
+    // deja prefill).
+    private native String nativeSetParams(String systemPrompt,
+            float temperature, float topP, int topK,
+            float repetitionIntensity);
     private native void nativeStop();
     private native String nativeReset();
 
@@ -109,6 +119,21 @@ public class MainActivity extends Activity {
     private CheckBox ragCheck;
     private TextView libraryView;
     private EditText draftView;
+    // Reglages labo v2.3, persistés SharedPreferences.
+    private EditText systemView;
+    private EditText tempView;
+    private EditText topPView;
+    private EditText topKView;
+    private EditText repView;
+    private EditText maxTokensView;
+    private Button applyLabButton;
+    private Button resetLabButton;
+    private volatile String labSystem = Lab.DEFAULT_SYSTEM;
+    private volatile float labTemp = Lab.TEMP_DEFAULT;
+    private volatile float labTopP = Lab.TOP_P_DEFAULT;
+    private volatile int labTopK = Lab.TOP_K_DEFAULT;
+    private volatile float labRep = Lab.REP_DEFAULT;
+    private volatile int labMaxTokens = Lab.MAX_TOKENS_DEFAULT;
     private Library library;
     private final Bm25 bm25 = new Bm25();
     // -2 = auto, -1 = aucun, >=0 = index skill manuel.
@@ -149,7 +174,7 @@ public class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("ia-local v2.2 — Luth-1.7B, memoire locale");
+        title.setText("ia-local v2.3 labo — Luth-1.7B, memoire locale");
         title.setTextSize(20);
         root.addView(title);
 
@@ -216,6 +241,47 @@ public class MainActivity extends Activity {
         libraryView.setTextSize(13);
         root.addView(libraryView);
 
+        // Section reglages labo v2.3 : valeurs bornees,
+        // persistees, appliquees via JNI. Changer le prompt
+        // systeme repart d'une conversation vide cote natif.
+        TextView labTitle = new TextView(this);
+        labTitle.setText("Reglages labo (prompt systeme, "
+                + "temperature 0-1,5, top_p 0-1, top_k 0-100, "
+                + "anti-repetition 0-2, max tokens 64-1024)");
+        labTitle.setTextSize(13);
+        root.addView(labTitle);
+        loadLabPrefs();
+        systemView = new EditText(this);
+        systemView.setHint("Prompt systeme");
+        systemView.setMinLines(1);
+        systemView.setMaxLines(3);
+        systemView.setText(labSystem);
+        root.addView(systemView);
+        LinearLayout labRow1 = new LinearLayout(this);
+        labRow1.setOrientation(LinearLayout.HORIZONTAL);
+        tempView = labField(labRow1, "temp", labTemp);
+        topPView = labField(labRow1, "top_p", labTopP);
+        topKView = labField(labRow1, "top_k", labTopK);
+        root.addView(labRow1);
+        LinearLayout labRow2 = new LinearLayout(this);
+        labRow2.setOrientation(LinearLayout.HORIZONTAL);
+        repView = labField(labRow2, "anti-rep", labRep);
+        maxTokensView = labField(labRow2, "max tokens",
+                labMaxTokens);
+        applyLabButton = new Button(this);
+        applyLabButton.setText("Appliquer");
+        applyLabButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { applyLab(); }
+        });
+        labRow2.addView(applyLabButton);
+        resetLabButton = new Button(this);
+        resetLabButton.setText("Defauts");
+        resetLabButton.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { resetLab(); }
+        });
+        labRow2.addView(resetLabButton);
+        root.addView(labRow2);
+
         chatView = new TextView(this);
         chatView.setTextSize(16);
         chatView.setTextIsSelectable(true);
@@ -245,7 +311,7 @@ public class MainActivity extends Activity {
         });
         row.addView(stopButton);
         resetButton = new Button(this);
-        resetButton.setText("Nouvelle conversation");
+        resetButton.setText("Nouvelle conversation (reset KV)");
         resetButton.setEnabled(false);
         resetButton.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
@@ -255,7 +321,8 @@ public class MainActivity extends Activity {
                 String err = nativeReset();
                 if (err == null) {
                     chatView.setText("");
-                    setStatus("Nouvelle conversation. " + battery());
+                    setStatus("Nouvelle conversation : KV et historique "
+                            + "anti-repetition vides. " + battery());
                 } else {
                     setStatus("Reset refuse : " + err);
                 }
@@ -341,6 +408,10 @@ public class MainActivity extends Activity {
                 skillModeButton.setEnabled(idle);
                 createSkillButton.setEnabled(idle && modelReady);
                 saveSkillButton.setEnabled(idle);
+                if (applyLabButton != null)
+                    applyLabButton.setEnabled(idle);
+                if (resetLabButton != null)
+                    resetLabButton.setEnabled(idle);
             }
         });
     }
@@ -426,6 +497,12 @@ public class MainActivity extends Activity {
                             tok.getAbsolutePath());
                     if (err != null) {
                         setStatus("Chargement refuse : " + err);
+                        return;
+                    }
+                    String perr = nativeSetParams(labSystem,
+                            labTemp, labTopP, labTopK, labRep);
+                    if (perr != null) {
+                        setStatus("Reglages labo refuses : " + perr);
                         return;
                     }
                     modelReady = true;
@@ -877,10 +954,31 @@ public class MainActivity extends Activity {
      * borne au budget.
      */
     private String[] pickSkill(String query) {
+        return pickSkill(query, null);
+    }
+
+    /**
+     * cmd non null : commande explicite du message. Elle prime
+     * sur le mode courant pour ce tour : skill nomme force,
+     * sinon auto forcee meme en mode aucun/manuel.
+     */
+    private String[] pickSkill(String query, Lab.Command cmd) {
         List<String> skills = library.list(true);
-        if (skills.isEmpty() || skillMode == -1) return null;
+        if (skills.isEmpty()) return null;
+        if (cmd == null && skillMode == -1) return null;
         try {
-            if (skillMode >= 0 && skillMode < skills.size()) {
+            if (cmd != null && cmd.forcedSkillName != null) {
+                int idx = Lab.findSkill(cmd.forcedSkillName, skills);
+                if (idx >= 0) {
+                    String name = skills.get(idx);
+                    return new String[] { name,
+                            truncate(library.read(true, name),
+                                    SKILL_BUDGET_CHARS) };
+                }
+                return null;  // nomme mais introuvable : diagnostic
+            }
+            if (cmd == null && skillMode >= 0
+                    && skillMode < skills.size()) {
                 String name = skills.get(skillMode);
                 return new String[] { name,
                         truncate(library.read(true, name),
@@ -908,9 +1006,32 @@ public class MainActivity extends Activity {
      * question. Retourne {promptNatif, resumeSources}.
      */
     private String[] buildPrompt(String query, boolean useRag) {
+        return buildPrompt(query, useRag, null);
+    }
+
+    /**
+     * Retourne {promptNatif, resumeSources, diagnostic}.
+     * Commande explicite : force RAG et/ou skill pour ce tour,
+     * et le resume dit ce qui a ete force.
+     */
+    private String[] buildPrompt(String query, boolean useRag,
+                                 Lab.Command cmd) {
+        boolean rag = useRag || (cmd != null && cmd.forceRag);
         StringBuilder sb = new StringBuilder();
         StringBuilder sources = new StringBuilder();
-        String[] skill = pickSkill(query);
+        if (cmd != null && cmd.any()) {
+            sources.append("commande forcee :");
+            if (cmd.forcedSkillName != null)
+                sources.append(" skill ").append(cmd.forcedSkillName);
+            else if (cmd.forceSkillAuto)
+                sources.append(" skills auto");
+            if (cmd.forceRag) sources.append(" documents");
+            sources.append(" | ");
+        }
+        String[] skill = pickSkill(query, cmd);
+        if (cmd != null && cmd.forcedSkillName != null
+                && skill == null)
+            sources.append("skill demande introuvable | ");
         activeSkillName = skill == null ? "" : skill[0];
         if (skill != null) {
             // En-tete conditionnel (v2.2) : le skill est une
@@ -929,13 +1050,15 @@ public class MainActivity extends Activity {
               .append(skill[1]).append("\n\n");
             sources.append("skill ").append(skill[0]);
         }
-        if (useRag) {
+        int ragHits = 0;
+        if (rag) {
             List<Bm25.Hit> hits;
             synchronized (bm25) { hits = bm25.search(query, RAG_TOP); }
             int budget = RAG_BUDGET_CHARS;
             StringBuilder rag = new StringBuilder();
             for (Bm25.Hit h : hits) {
                 if (budget <= 0) break;
+                ragHits++;
                 String piece = truncate(h.chunk.text, budget);
                 rag.append("[Source : ").append(h.chunk.source)
                    .append("]\n").append(piece).append("\n\n");
@@ -950,7 +1073,12 @@ public class MainActivity extends Activity {
             }
         }
         sb.append("Question : ").append(query);
-        return new String[] { sb.toString(), sources.toString() };
+        String prompt = sb.toString();
+        String diag = Lab.diagnostic(
+                skill == null ? "" : skill[0], ragHits,
+                prompt.length(), labTemp, labTopP, labTopK, labRep,
+                labMaxTokens);
+        return new String[] { prompt, sources.toString(), diag };
     }
 
     private void createSkill() {
@@ -1021,9 +1149,14 @@ public class MainActivity extends Activity {
         setBusyUi(true);
         new Thread(new Runnable() {
             @Override public void run() {
-                String[] built = buildPrompt(prompt, useRag);
+                Lab.Command cmd = Lab.parseCommand(prompt);
+                String[] built = buildPrompt(prompt, useRag,
+                        cmd.any() ? cmd : null);
                 synchronized (stateLock) { busy = false; }
-                generate(prompt, built[0], false, built[1]);
+                String src = built[1];
+                generate(prompt, built[0], false,
+                        (src.isEmpty() ? "" : src + "\n")
+                                + built[2]);
             }
         }).start();
     }
@@ -1060,8 +1193,10 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 String result = nativeGenerate(nativePrompt,
-                        captureDraft ? SKILL_MAX_TOKENS
-                                     : MAX_TOKENS);
+                        captureDraft
+                                ? Math.max(SKILL_MAX_TOKENS,
+                                        labMaxTokens)
+                                : labMaxTokens);
                 capturing = false;
                 synchronized (stateLock) { busy = false; generating = false; }
                 setBusyUi(false);
@@ -1108,5 +1243,121 @@ public class MainActivity extends Activity {
                 }
             }
         }).start();
+    }
+
+    // ---- Reglages labo v2.3 ----
+
+    private EditText labField(LinearLayout row, String label,
+                              float value) {
+        EditText e = new EditText(this);
+        e.setHint(label);
+        e.setText(String.format(Locale.FRANCE, "%.2f", value)
+                .replace(',', '.'));
+        e.setSingleLine(true);
+        row.addView(e, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        return e;
+    }
+
+    private EditText labField(LinearLayout row, String label,
+                              int value) {
+        EditText e = new EditText(this);
+        e.setHint(label);
+        e.setText(String.valueOf(value));
+        e.setSingleLine(true);
+        row.addView(e, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        return e;
+    }
+
+    private void loadLabPrefs() {
+        SharedPreferences p = getSharedPreferences("labo",
+                MODE_PRIVATE);
+        labSystem = Lab.cleanSystem(p.getString("system",
+                Lab.DEFAULT_SYSTEM));
+        labTemp = Lab.clamp(p.getFloat("temp", Lab.TEMP_DEFAULT),
+                Lab.TEMP_MIN, Lab.TEMP_MAX, Lab.TEMP_DEFAULT);
+        labTopP = Lab.clamp(p.getFloat("top_p", Lab.TOP_P_DEFAULT),
+                Lab.TOP_P_MIN, Lab.TOP_P_MAX, Lab.TOP_P_DEFAULT);
+        labTopK = Lab.clamp(p.getInt("top_k", Lab.TOP_K_DEFAULT),
+                Lab.TOP_K_MIN, Lab.TOP_K_MAX);
+        labRep = Lab.clamp(p.getFloat("rep", Lab.REP_DEFAULT),
+                Lab.REP_MIN, Lab.REP_MAX, Lab.REP_DEFAULT);
+        labMaxTokens = Lab.clamp(
+                p.getInt("max_tokens", Lab.MAX_TOKENS_DEFAULT),
+                Lab.MAX_TOKENS_MIN, Lab.MAX_TOKENS_MAX);
+    }
+
+    private void saveLabPrefs() {
+        getSharedPreferences("labo", MODE_PRIVATE).edit()
+                .putString("system", labSystem)
+                .putFloat("temp", labTemp)
+                .putFloat("top_p", labTopP)
+                .putInt("top_k", labTopK)
+                .putFloat("rep", labRep)
+                .putInt("max_tokens", labMaxTokens)
+                .apply();
+    }
+
+    private void showLab() {
+        systemView.setText(labSystem);
+        tempView.setText(String.valueOf(labTemp));
+        topPView.setText(String.valueOf(labTopP));
+        topKView.setText(String.valueOf(labTopK));
+        repView.setText(String.valueOf(labRep));
+        maxTokensView.setText(String.valueOf(labMaxTokens));
+    }
+
+    private void applyLab() {
+        synchronized (stateLock) {
+            if (busy || loading) return;
+        }
+        labSystem = Lab.cleanSystem(
+                systemView.getText().toString());
+        labTemp = Lab.clamp(Lab.parseFloat(
+                tempView.getText().toString(), Lab.TEMP_DEFAULT),
+                Lab.TEMP_MIN, Lab.TEMP_MAX, Lab.TEMP_DEFAULT);
+        labTopP = Lab.clamp(Lab.parseFloat(
+                topPView.getText().toString(), Lab.TOP_P_DEFAULT),
+                Lab.TOP_P_MIN, Lab.TOP_P_MAX, Lab.TOP_P_DEFAULT);
+        labTopK = Lab.clamp(Lab.parseInt(
+                topKView.getText().toString(), Lab.TOP_K_DEFAULT),
+                Lab.TOP_K_MIN, Lab.TOP_K_MAX);
+        labRep = Lab.clamp(Lab.parseFloat(
+                repView.getText().toString(), Lab.REP_DEFAULT),
+                Lab.REP_MIN, Lab.REP_MAX, Lab.REP_DEFAULT);
+        labMaxTokens = Lab.clamp(Lab.parseInt(
+                maxTokensView.getText().toString(),
+                Lab.MAX_TOKENS_DEFAULT),
+                Lab.MAX_TOKENS_MIN, Lab.MAX_TOKENS_MAX);
+        saveLabPrefs();
+        showLab();
+        if (modelReady) {
+            String err = nativeSetParams(labSystem, labTemp,
+                    labTopP, labTopK, labRep);
+            if (err != null) {
+                setStatus("Reglages refuses : " + err);
+                return;
+            }
+        }
+        setStatus(String.format(Locale.FRANCE,
+                "Reglages labo appliques : temp=%.2f top_p=%.2f "
+                + "top_k=%d anti-rep=%.2f max_tokens=%d. "
+                + "Si le prompt systeme a change, conversation "
+                + "reinitialisee. %s",
+                labTemp, labTopP, labTopK, labRep, labMaxTokens,
+                battery()));
+    }
+
+    private void resetLab() {
+        labSystem = Lab.DEFAULT_SYSTEM;
+        labTemp = Lab.TEMP_DEFAULT;
+        labTopP = Lab.TOP_P_DEFAULT;
+        labTopK = Lab.TOP_K_DEFAULT;
+        labRep = Lab.REP_DEFAULT;
+        labMaxTokens = Lab.MAX_TOKENS_DEFAULT;
+        saveLabPrefs();
+        showLab();
+        applyLab();
     }
 }
