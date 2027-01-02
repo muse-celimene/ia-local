@@ -1,4 +1,4 @@
-# ia-local v2.1 — app Android, mémoire locale, anti-répétition
+# ia-local v2.2 — app Android, mémoire locale, sélection de skill stricte
 
 Chat 100 % local avec Luth-1.7B-Instruct quantifié Q4 g32, moteur
 maison C++ (kernel SDOT NEON x4 lignes, 2 threads gros cœurs,
@@ -42,13 +42,37 @@ elle-même.
   Markdown en stockage interne (import SAF text/* multi-sélection,
   512 Ko/fichier, 20 Mo total, 200 fichiers/dossier, noms assainis,
   binaire rejeté, suppression, persistance entre lancements).
+- `src/re/celimene/ialocal/app/SkillSelect.java` : sélection auto
+  de skill stricte, logique pure testable hors appareil.
 - `src/re/celimene/ialocal/app/Bm25.java` : RAG lexical BM25 maison
   (extraits ~600 caractères, recouvrement 100, index inversé en
   mémoire reconstruit au lancement, top 3, budget 2 400 caractères,
-  sources affichées, interrupteur RAG). Skills : sélection auto par
-  recouvrement lexical (seuil 0,25) ou manuelle (bouton cyclique
-  auto/aucun/chaque skill), instructions injectées en préfixe
-  (budget 3 000 caractères), skill actif affiché dans les sources.
+  sources affichées, interrupteur RAG). Skills : sélection auto
+  stricte v2.2 (`SkillSelect.java` : score pondéré nom/déclencheurs
+  sur nom + en-tête 400 caractères, seuil 0,5, ≥ 2 mots communs,
+  pas d'égalité ; un skill « action » exige un déclencheur fort
+  — webapp/html/page/application/outil/calculatrice — et une
+  question de capacité « sais tu / peux tu / quelles sont » ne
+  le déclenche jamais) ou manuelle (bouton cyclique
+  auto/aucun/chaque skill, prioritaire ; mode aucun respecté),
+  instructions injectées en préfixe avec en-tête conditionnel
+  (appliquer seulement si la demande correspond, sinon répondre
+  normalement ; budget 3 000 caractères), skill actif affiché
+  dans les sources. Fait appareil 2027-01-02 : « sais tu
+  calculer » avait sélectionné webapp-monopage à tort (réponse
+  HTML) ; cas de test hôte : cette question → aucun skill,
+  « réalisons une webapp calculatrice scientifique monopage »
+  → webapp, « calcule log(2) » → pas webapp. Correction
+  vérificateur : la formulation longue réelle « réalisons une
+  petite webapp monopage réalisant une calculatrice
+  scientifique, tu es libre d'utiliser les langages de script
+  que tu veux » scorait 0,235 (dénominateur dilué,
+  calculatrice ≠ calculateur) ; normalisation morphologique
+  simple (famille calcul*, pluriels) + critère déclencheur
+  fort distinct du score (déclencheur + ≥ 2 correspondances
+  fortes nom/en-tête, hors capacité) → webapp, sans rouvrir
+  « sais tu calculer » / « calcule log(2) » / « peux tu faire
+  une webapp ».
   Création de skill : sujet saisi, brouillon Markdown structuré
   généré par le modèle, éditable, enregistré seulement après
   validation utilisateur, réutilisable immédiatement.
@@ -58,12 +82,12 @@ elle-même.
 - `assets/tokenizer.bin` : tables BPE Qwen.
 - `.github/workflows/build-v1.yml` : à placer à la racine du dépôt
   (`.github/workflows/`), le projet vivant dans `android/`.
-  Concurrency cancel-in-progress, caches NDK/Gradle, release `v2.1`
+  Concurrency cancel-in-progress, caches NDK/Gradle, release `v2.2`
   avec l'APK uniquement.
 
 `applicationId` : `re.celimene.ialocal.app`, distinct du benchmark
 (`re.celimene.ialocal`) pour éviter tout conflit de signature.
-versionCode 5, versionName 2.1, compile/target 34, min 26,
+versionCode 6, versionName 2.2, compile/target 34, min 26,
 arm64-v8a uniquement, AGP 8.5.2, NDK 26.1.10909125, CMake 3.22.1.
 
 ## Durcissement moteur (remarques vérificateur)
