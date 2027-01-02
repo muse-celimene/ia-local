@@ -1,4 +1,4 @@
-# ia-local v2.3 labo — app Android, mémoire locale, réglages de test
+# ia-local v2.4 UX onglets — app Android, mémoire locale, réglages de test
 
 Chat 100 % local avec Luth-1.7B-Instruct quantifié Q4 g32, moteur
 maison C++ (kernel SDOT NEON x4 lignes, 2 threads gros cœurs,
@@ -84,12 +84,12 @@ elle-même.
 - `assets/tokenizer.bin` : tables BPE Qwen.
 - `.github/workflows/build-v1.yml` : à placer à la racine du dépôt
   (`.github/workflows/`), le projet vivant dans `android/`.
-  Concurrency cancel-in-progress, caches NDK/Gradle, release `v2.3`
+  Concurrency cancel-in-progress, caches NDK/Gradle, release `v2.4`
   avec l'APK uniquement.
 
 `applicationId` : `re.celimene.ialocal.app`, distinct du benchmark
 (`re.celimene.ialocal`) pour éviter tout conflit de signature.
-versionCode 7, versionName 2.3, compile/target 34, min 26,
+versionCode 8, versionName 2.4, compile/target 34, min 26,
 arm64-v8a uniquement, AGP 8.5.2, NDK 26.1.10909125, CMake 3.22.1.
 
 ## Réglages labo et commandes explicites (v2.3)
@@ -120,7 +120,25 @@ si l'interrupteur est éteint. Sans commande, comportement v2.2
 inchangé. Le résumé des sources dit ce qui a été forcé, et
 chaque tour affiche un diagnostic : skill injecté ou aucun,
 nombre d'extraits RAG, taille du prompt injecté en caractères,
-paramètres de sampling utilisés. Bouton « Nouvelle
+paramètres de sampling utilisés.
+
+## UX onglets (v2.4)
+
+Retour Galaxy sur v2.3 : réponse invisible, compteur de tokens
+jugé élevé. Cause : tous les contrôles (pack, bibliothèque,
+labo) empilés au-dessus du chat écrasaient la zone conversation,
+et sources + diagnostic précédaient la réponse. v2.4 : onglets
+Chat | Bibliothèque | Réglages en haut, Chat par défaut et
+prioritaire (conversation presque plein écran, message +
+Envoyer/Stop toujours visibles, statut compact une ligne,
+seule action hors envoi : nouvelle conversation). Bibliothèque :
+import docs/skills, RAG, mode skill, création/enregistrement de
+skill. Réglages : pack/modèle et labo. Streaming token par token
+sur le fil UI avec défilement automatique ; rien entre la
+question et la réponse, diagnostic replié en une ligne `[diag]`
+sous la réponse. Compteur explicite « réponse : N tokens en X s
+= Y tok/s (prompt non compté) » : le natif ne compte que les
+tokens générés du tour, ni prompt ni historique. Bouton « Nouvelle
 conversation (reset KV) » : KV et historique anti-répétition
 vidés (vérifié côté natif, `reset_session`).
 
