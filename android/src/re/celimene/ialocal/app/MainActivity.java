@@ -27,7 +27,7 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * ia-local v1.1 : chat 100 % local avec Luth-1.7B Q4.
+ * ia-local v1.2 : chat 100 % local avec Luth-1.7B Q4.
  *
  * Aucune permission : le pack modele (1,08 Go) est choisi par
  * l'utilisateur via le Storage Access Framework
@@ -109,7 +109,7 @@ public class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("ia-local v1.1 — Luth-1.7B local");
+        title.setText("ia-local v1.2 — Luth-1.7B local");
         title.setTextSize(20);
         root.addView(title);
 
@@ -375,25 +375,6 @@ public class MainActivity extends Activity {
         return seg == null ? "" : seg;
     }
 
-    /** Taille declaree SAF (SIZE), -1 si inconnue. */
-    private long declaredSize(Uri uri) {
-        Cursor c = null;
-        try {
-            c = getContentResolver().query(uri,
-                    new String[] { OpenableColumns.SIZE },
-                    null, null, null);
-            if (c != null && c.moveToFirst()) {
-                int i = c.getColumnIndex(OpenableColumns.SIZE);
-                if (i >= 0 && !c.isNull(i)) return c.getLong(i);
-            }
-        } catch (Exception ignored) {
-            // taille verifiee de toute facon pendant la copie
-        } finally {
-            if (c != null) c.close();
-        }
-        return -1;
-    }
-
     private static long expectedPartSize(int i) {
         return i < PART_COUNT - 1 ? PART_SIZE : LAST_PART_SIZE;
     }
@@ -401,8 +382,11 @@ public class MainActivity extends Activity {
     /**
      * Trie les parties par nom affiche et valide : exactement
      * part00..part04 dans l'ordre (suffixe .part0i, suffixe de
-     * doublon " (n)" tolere), taille declaree exacte quand elle
-     * est connue. Retourne null + statut si rejet.
+     * doublon " (n)" tolere). Pas de rejet sur la taille declaree
+     * SAF : certains fournisseurs declarent 0 pour des fichiers
+     * locaux reels (constate sur Galaxy, v1.1). La copie
+     * plafonnee par partie, la taille exacte reelle lue et le
+     * SHA-256 final suffisent. Retourne null + statut si rejet.
      */
     private List<Uri> sortAndValidateParts(List<Uri> uris) {
         final List<String> names = new ArrayList<String>();
@@ -427,13 +411,6 @@ public class MainActivity extends Activity {
                         + "), recu : " + name
                         + ". Selectionnez les 5 parties "
                         + "part00 a part04. Fichier rejete.");
-                return null;
-            }
-            long declared = declaredSize(uris.get(idx));
-            if (declared >= 0 && declared != expectedPartSize(i)) {
-                setStatus("Taille declaree de " + name + " : "
-                        + declared + " octets, attendu "
-                        + expectedPartSize(i) + ". Fichier rejete.");
                 return null;
             }
             sorted.add(uris.get(idx));
@@ -463,6 +440,12 @@ public class MainActivity extends Activity {
             busy = true;  // envoi/reset/choix bloques pendant la copie
         }
         setBusyUi(true);
+        // Statut immediat : l'utilisateur voit que la selection
+        // est prise en compte avant validation et copie.
+        setStatus(uris.size() == PART_COUNT
+                ? "Assemblage des 5 parties..."
+                : uris.size() == 1 ? "Copie du pack..."
+                : "Verification de la selection...");
         new Thread(new Runnable() {
             @Override public void run() {
                 File tmp = new File(getFilesDir(), PACK_NAME + ".tmp");
@@ -522,7 +505,7 @@ public class MainActivity extends Activity {
                                     donePart += n;
                                     doneTotal += n;
                                     if (doneTotal - lastReport
-                                            > 32L << 20) {
+                                            > 8L << 20) {
                                         lastReport = doneTotal;
                                         setStatus(String.format(
                                                 Locale.FRANCE,
