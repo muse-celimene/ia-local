@@ -28,10 +28,11 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * ia-local v2.1 : chat 100 % local avec Luth-1.7B Q4,
+ * ia-local v2.2 : chat 100 % local avec Luth-1.7B Q4,
  * memoire locale (bibliotheque SAF, RAG BM25, skills Markdown,
  * creation de skill validee par l'utilisateur), anti-repetition
- * natif (penalites, no-repeat-4gram, arret anti-boucle).
+ * natif (penalites, no-repeat-4gram, arret anti-boucle),
+ * selection auto de skill stricte (SkillSelect).
  *
  * Aucune permission : le pack modele (1,08 Go) est choisi par
  * l'utilisateur via le Storage Access Framework
@@ -58,7 +59,10 @@ public class MainActivity extends Activity {
     private static final int RAG_TOP = 3;
     private static final int RAG_BUDGET_CHARS = 2400;
     private static final int SKILL_BUDGET_CHARS = 3000;
-    private static final double SKILL_AUTO_THRESHOLD = 0.25;
+    // Selection auto de skill : SkillSelect (seuil 0,5, >= 2 mots
+    // communs, declencheur fort pour les skills action, jamais
+    // sur une question de capacite). v2.2 apres le faux positif
+    // « sais tu calculer » -> webapp sur le Galaxy.
     private static final long PACK_SIZE = 1075796352L;
     private static final String PACK_SHA256 =
             "6e11065e0ab07bf595d65decf996fd47dcd810967769b392da405f61fa328f40";
@@ -145,7 +149,7 @@ public class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("ia-local v2.1 — Luth-1.7B, memoire locale");
+        title.setText("ia-local v2.2 — Luth-1.7B, memoire locale");
         title.setTextSize(20);
         root.addView(title);
 
@@ -865,9 +869,12 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Skill applicable : manuel si choisi, sinon auto par
-     * recouvrement lexical >= seuil. Retourne {nom, contenu}
-     * ou null. Contenu borne au budget.
+     * Skill applicable : manuel si choisi (prioritaire), aucun
+     * si mode aucun, sinon auto stricte (SkillSelect : seuil
+     * 0,5, >= 2 mots communs sur nom+en-tete, declencheur fort
+     * pour les skills action, jamais sur une question de
+     * capacite). Retourne {nom, contenu} ou null. Contenu
+     * borne au budget.
      */
     private String[] pickSkill(String query) {
         List<String> skills = library.list(true);
@@ -879,19 +886,14 @@ public class MainActivity extends Activity {
                         truncate(library.read(true, name),
                                 SKILL_BUDGET_CHARS) };
             }
-            String bestName = null, bestText = null;
-            double best = 0;
-            for (String name : skills) {
-                String text = library.read(true, name);
-                double score = Bm25.overlapScore(query,
-                        name + " " + text);
-                if (score > best) {
-                    best = score; bestName = name; bestText = text;
-                }
-            }
-            if (bestName != null && best >= SKILL_AUTO_THRESHOLD)
-                return new String[] { bestName,
-                        truncate(bestText, SKILL_BUDGET_CHARS) };
+            List<String> texts = new ArrayList<String>();
+            for (String name : skills)
+                texts.add(library.read(true, name));
+            int idx = SkillSelect.pickAuto(query, skills, texts);
+            if (idx >= 0)
+                return new String[] { skills.get(idx),
+                        truncate(texts.get(idx),
+                                SKILL_BUDGET_CHARS) };
         } catch (Exception ignored) { }
         return null;
     }
@@ -911,8 +913,19 @@ public class MainActivity extends Activity {
         String[] skill = pickSkill(query);
         activeSkillName = skill == null ? "" : skill[0];
         if (skill != null) {
+            // En-tete conditionnel (v2.2) : le skill est une
+            // methode a appliquer seulement si la demande
+            // correspond ; sinon reponse normale, sans produire
+            // son format de sortie (faux positif Galaxy :
+            // « sais tu calculer » -> page HTML).
             sb.append("[Skill actif : ").append(skill[0])
-              .append("]\nSuis ces instructions :\n")
+              .append("]\nCe skill est une methode a appliquer "
+                      + "UNIQUEMENT si la demande ci-dessous "
+                      + "correspond a son objet. Si elle n'y "
+                      + "correspond pas, ou si c'est une simple "
+                      + "question (capacite, calcul, information), "
+                      + "reponds normalement en texte, sans "
+                      + "produire le format de sortie du skill.\n")
               .append(skill[1]).append("\n\n");
             sources.append("skill ").append(skill[0]);
         }

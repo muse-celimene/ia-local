@@ -65,11 +65,20 @@ public final class Bm25 {
     /** Minuscules, accents retires, tokens alphanumeriques >= 2. */
     public static List<String> tokenize(String text) {
         List<String> out = new ArrayList<String>();
+        for (String tok : tokenizeRaw(text))
+            if (!STOP.contains(tok)) out.add(tok);
+        return out;
+    }
+
+    /** Tokens normalises sans retrait des mots-outils (v2.2 :
+     * detection des questions de capacite « sais tu »...). */
+    public static List<String> tokenizeRaw(String text) {
+        List<String> out = new ArrayList<String>();
         if (text == null) return out;
         String norm = Normalizer.normalize(text.toLowerCase(Locale.FRANCE),
                 Normalizer.Form.NFD).replaceAll("\\p{M}+", "");
         for (String tok : norm.split("[^a-z0-9]+")) {
-            if (tok.length() >= 2 && !STOP.contains(tok)) out.add(tok);
+            if (tok.length() >= 2) out.add(tok);
         }
         return out;
     }
